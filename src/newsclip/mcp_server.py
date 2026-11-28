@@ -609,7 +609,9 @@ def _markdown_export_path(service: NewsclipService, filename: str) -> Path:
     ):
         raise UsageError("markdown filename must be a plain .md filename")
 
-    export_root = service.archive_path.parent / MCP_EXPORT_DIRECTORY
+    export_root = getattr(service, "export_root", None) or (
+        service.archive_path.parent / MCP_EXPORT_DIRECTORY
+    )
     try:
         export_root.mkdir(mode=0o700, parents=True, exist_ok=True)
         if export_root.is_symlink() or not export_root.is_dir():

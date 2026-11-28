@@ -20,6 +20,38 @@ from .private_state import atomic_private_write, exclusive_lock
 
 _USER = re.compile(r"[a-z][a-z0-9_-]{0,47}\Z")
 _CURRENT_USER: ContextVar[str | None] = ContextVar("newsclip_user", default=None)
+_TRUE_VALUES = frozenset({"1", "true", "yes", "on"})
+_FALSE_VALUES = frozenset({"", "0", "false", "no", "off"})
+
+
+def _parse_bool_env(name: str) -> bool:
+    raw = os.environ.get(name)
+    if raw is None:
+        return False
+    normalized = raw.strip().lower()
+    if normalized in _FALSE_VALUES:
+        return False
+    if normalized in _TRUE_VALUES:
+        return True
+    raise ValueError(f"{name} must be a boolean (0/1, false/true)")
+
+
+def shared_archive_enabled() -> bool:
+    return _parse_bool_env("NEWSCLIP_SHARED_ARCHIVE")
+
+
+def auto_archive_get_enabled() -> bool:
+    return _parse_bool_env("NEWSCLIP_AUTO_ARCHIVE_GET")
+
+
+def archive_file_path() -> Path:
+    if shared_archive_enabled():
+        with user_scope(None):
+            return (
+                application_root("NEWSCLIP_DATA_HOME", ".local/share")
+                / "archive.sqlite3"
+            )
+    return application_root("NEWSCLIP_DATA_HOME", ".local/share") / "archive.sqlite3"
 
 
 def require_user(value: str) -> str:

@@ -1466,13 +1466,15 @@ class ArchiveStore:
         try:
             if self.path.parent.exists():
                 os.chmod(self.path.parent, 0o700)
-            for path in (
-                self.path,
+            if self.path.exists():
+                os.chmod(self.path, 0o600)
+            for sidecar in (
                 Path(f"{self.path}-wal"),
                 Path(f"{self.path}-shm"),
             ):
-                if path.exists():
-                    os.chmod(path, 0o600)
+                with suppress(FileNotFoundError):
+                    if sidecar.exists():
+                        os.chmod(sidecar, 0o600)
         except OSError as error:
             raise PersistenceError("archive mode enforcement failed") from error
 

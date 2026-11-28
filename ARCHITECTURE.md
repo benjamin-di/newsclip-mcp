@@ -93,10 +93,19 @@ Negative authentication, challenge and paywall signals take precedence over
 plausible prose. Only independently accepted FULL content becomes an Article.
 A verified session does not establish entitlement to every article.
 
-`get` returns accepted content transiently. `save` commits immutable raw-fetch
-evidence and an extraction revision in SQLite; Markdown is a derived export.
-Re-extraction reads stored bytes, and archive search does not contact providers.
-Backups use SQLite's consistent backup path rather than copying live WAL files.
+`get` returns accepted content transiently by default; setting
+`NEWSCLIP_AUTO_ARCHIVE_GET=1` additionally commits accepted `FULL` retrievals
+to the archive without persisting non-`FULL` responses. `save` commits
+immutable raw-fetch evidence and an extraction revision in SQLite; Markdown is
+a derived export. Re-extraction reads stored bytes, and archive search does not
+contact providers. Backups use SQLite's consistent backup path rather than
+copying live WAL files.
+
+Multi-user deployments isolate each user's SQLite archive by default. Setting
+`NEWSCLIP_SHARED_ARCHIVE=1` explicitly opts into one shared SQLite archive at
+`<NEWSCLIP_DATA_HOME>/archive.sqlite3` across all registered users of the
+instance while keeping Markdown exports, sessions, browser profiles, incidents
+and request diagnostics per-user.
 
 ## Optional account maintenance
 

@@ -47,3 +47,43 @@ def test_registry_cannot_block_or_redirect_authentication(tmp_path, kind):
         path.write_bytes(b" " * (1024 * 1024 + 1))
     with pytest.raises(PrivateStateError):
         load_users(path)
+
+
+def test_archive_and_auto_archive_env_flags_fail_closed(monkeypatch, tmp_path):
+    from newsclip.tenancy import (
+        archive_file_path,
+        auto_archive_get_enabled,
+        shared_archive_enabled,
+        user_scope,
+    )
+
+    monkeypatch.setenv("NEWSCLIP_DATA_HOME", str(tmp_path / "data"))
+    monkeypatch.delenv("NEWSCLIP_SHARED_ARCHIVE", raising=False)
+    monkeypatch.delenv("NEWSCLIP_AUTO_ARCHIVE_GET", raising=False)
+    assert not shared_archive_enabled()
+    assert not auto_archive_get_enabled()
+    with user_scope("alice"):
+        assert archive_file_path() == tmp_path / "data/users/alice/archive.sqlite3"
+
+    for truthy in ("1", "true", "TRUE", "yes", "on"):
+        monkeypatch.setenv("NEWSCLIP_SHARED_ARCHIVE", truthy)
+        monkeypatch.setenv("NEWSCLIP_AUTO_ARCHIVE_GET", truthy)
+        assert shared_archive_enabled()
+        assert auto_archive_get_enabled()
+        with user_scope("alice"):
+            assert archive_file_path() == tmp_path / "data/archive.sqlite3"
+
+    for falsy in ("", "0", "false", "no", "off"):
+        monkeypatch.setenv("NEWSCLIP_SHARED_ARCHIVE", falsy)
+        monkeypatch.setenv("NEWSCLIP_AUTO_ARCHIVE_GET", falsy)
+        assert not shared_archive_enabled()
+        assert not auto_archive_get_enabled()
+
+    for invalid in ("maybe", "2", "shared"):
+        monkeypatch.setenv("NEWSCLIP_SHARED_ARCHIVE", invalid)
+        with pytest.raises(ValueError, match="NEWSCLIP_SHARED_ARCHIVE"):
+            shared_archive_enabled()
+        monkeypatch.delenv("NEWSCLIP_SHARED_ARCHIVE", raising=False)
+        monkeypatch.setenv("NEWSCLIP_AUTO_ARCHIVE_GET", invalid)
+        with pytest.raises(ValueError, match="NEWSCLIP_AUTO_ARCHIVE_GET"):
+            auto_archive_get_enabled()

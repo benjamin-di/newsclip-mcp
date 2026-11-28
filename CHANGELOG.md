@@ -3,6 +3,18 @@
 All notable changes are recorded here. This project follows Semantic Versioning.
 Earlier releases are recorded in their release tags.
 
+## [2.5.0] - 2026-11-29
+
+### Added
+
+- Add opt-in `NEWSCLIP_SHARED_ARCHIVE=1` mode to share one `<NEWSCLIP_DATA_HOME>/archive.sqlite3` database across all registered users while keeping Markdown exports, sessions, browser profiles, and diagnostics isolated per user.
+- Add opt-in `NEWSCLIP_AUTO_ARCHIVE_GET=1` mode to automatically archive accepted `FULL` retrievals from `get` without persisting non-`FULL` responses.
+
+### Upgrade
+
+- Action required: none (both flags default to off, preserving per-user archive isolation and transient `get`).
+- Rollback: compatible with 2.4.0; SQLite archive schema, sessions, account controls, and configuration formats are unchanged.
+
 ## [2.4.0] - 2026-11-27
 
 ### Changed

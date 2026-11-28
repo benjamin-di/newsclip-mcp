@@ -60,6 +60,8 @@ changing aliases is not an account-transfer operation.
 | `NEWSCLIP_LOGIN_TOKEN_FILE` | Private file containing the shared internal service token |
 | `NEWSCLIP_STATE_HOME` | Sessions, profiles, locks and private diagnostic state |
 | `NEWSCLIP_DATA_HOME` | SQLite archives and exports |
+| `NEWSCLIP_SHARED_ARCHIVE` | Optional boolean (`1`/`true`); shares `<NEWSCLIP_DATA_HOME>/archive.sqlite3` across all registered users while keeping exports per-user (default `0`, isolated per user) |
+| `NEWSCLIP_AUTO_ARCHIVE_GET` | Optional boolean (`1`/`true`); commits accepted `FULL` `get` retrievals to the archive (default `0`, transient `get`) |
 | `NEWSCLIP_PROVIDER_ALLOWLIST` | Optional comma-separated provider subset |
 | `NEWSCLIP_SEARCH_API_KEY_GUARDIAN` | Operator-supplied Guardian Open Platform API key |
 | `NEWSCLIP_URL` / `NEWSCLIP_TOKEN_FILE` | CLI client's user URL and private bearer file |

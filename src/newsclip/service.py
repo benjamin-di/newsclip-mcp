@@ -263,6 +263,8 @@ class NewsclipService:
         candidate_client_factory: (
             Callable[[str], AbstractContextManager[HttpClient]] | None
         ) = None,
+        export_root: Path | None = None,
+        auto_archive_get: bool = False,
     ) -> None:
         self._subscription_routing: SubscriptionRouting | None = None
         self._registry = registry
@@ -270,6 +272,8 @@ class NewsclipService:
         self._extractor = extractor
         self._sessions = sessions
         self._archive = archive
+        self._export_root = export_root
+        self._auto_archive_get = auto_archive_get
         self._browser_retriever = browser_retriever
         self._verification_client_factory = verification_client_factory
         self._provider_check_verification_client_factory = (
@@ -475,6 +479,12 @@ class NewsclipService:
     @property
     def archive_path(self) -> Path:
         return self._require_archive().path
+
+    @property
+    def export_root(self) -> Path:
+        if self._export_root is not None:
+            return self._export_root
+        return self.archive_path.parent / "exports"
 
     def login(
         self,
@@ -1690,6 +1700,11 @@ class NewsclipService:
             )
         if assessment.access_state is AccessState.FULL:
             self._recovery_article_verified(provider.key, url, fetch.retrieved_at)
+            if self._auto_archive_get and self._archive is not None:
+                with timing_step(TimingStep.ARCHIVE, provider=provider.key):
+                    self._archive.save(
+                        provider.key, article, fetch, assessment, extraction
+                    )
         return article
 
     def probe_transport(

@@ -486,3 +486,147 @@ def test_unsafe_public_prefixes_are_refused(url):
 
     with pytest.raises(ValueError):
         validate_public_url(url)
+
+
+def test_shared_archive_composition_shares_db_and_isolates_exports(
+    monkeypatch, tmp_path
+):
+    from newsclip.mcp_server import _markdown_export_path
+
+    monkeypatch.setenv("NEWSCLIP_STATE_HOME", str(tmp_path / "state"))
+    monkeypatch.setenv("NEWSCLIP_DATA_HOME", str(tmp_path / "data"))
+    monkeypatch.setenv("NEWSCLIP_PROVIDER_ALLOWLIST", "cnbc")
+    monkeypatch.setenv("NEWSCLIP_SHARED_ARCHIVE", "1")
+    monkeypatch.setenv("NEWSCLIP_AUTO_ARCHIVE_GET", "1")
+    alice = build_mcp_service(user="alice")
+    bob = build_mcp_service(user="bob")
+    carol = build_mcp_service(user="carol")
+    try:
+        expected_db = tmp_path / "data/archive.sqlite3"
+        assert alice.archive_path == expected_db
+        assert bob.archive_path == expected_db
+        assert carol.archive_path == expected_db
+        assert alice.export_root == tmp_path / "data/users/alice/exports"
+        assert bob.export_root == tmp_path / "data/users/bob/exports"
+        assert carol.export_root == tmp_path / "data/users/carol/exports"
+        assert (
+            _markdown_export_path(alice, "clip.md")
+            == tmp_path / "data/users/alice/exports/clip.md"
+        )
+        assert (
+            _markdown_export_path(bob, "clip.md")
+            == tmp_path / "data/users/bob/exports/clip.md"
+        )
+        assert alice._sessions._store.root == tmp_path / "state/users/alice"
+        assert bob._sessions._store.root == tmp_path / "state/users/bob"
+        assert carol._sessions._store.root == tmp_path / "state/users/carol"
+        assert alice._auto_archive_get is True
+        assert bob._auto_archive_get is True
+    finally:
+        alice.close()
+        bob.close()
+        carol.close()
+
+
+def test_shared_archive_and_auto_archive_get_across_three_users(tmp_path):
+    from newsclip.archive import ArchiveStore
+
+    registry = tmp_path / "users.json"
+    tokens = {}
+    for name in ("alice", "bob", "carol"):
+        token_file = tmp_path / f"{name}.token"
+        add_user(registry, name, token_file)
+        tokens[name] = token_file.read_text().strip()
+
+    shared_db = tmp_path / "data" / "archive.sqlite3"
+
+    def make_shared_service(user: str):
+        svc = _service(tmp_path / "users" / user, ConnectProvider())
+        svc._archive = ArchiveStore(
+            shared_db, registry=svc._registry, extractor=svc._extractor
+        )
+        svc._export_root = tmp_path / "users" / user / "exports"
+        svc._auto_archive_get = True
+        return svc
+
+    provider = Provider()
+    provider.tamper = {"person_id": "alice"}
+    config = ConnectionsConfig(
+        OIDCConfig(
+            provider.issuer,
+            "newsclip-ui",
+            "http://127.0.0.1",
+            tmp_path / "browser",
+            required_group="example-users",
+            cookie_name="__Host-newsclip-connections",
+            allow_loopback_http=True,
+        ),
+        "person_id",
+        {},
+    )
+    app = build_standalone_app(
+        users_path=registry,
+        public_url="http://127.0.0.1",
+        login_token="synthetic-internal-token-at-least-32-characters",
+        service_factory=make_shared_service,
+        backend_factory=Backend,
+        connections_config=config,
+        oidc_transport=provider.transport(),
+    )
+    with TestClient(app, base_url="http://127.0.0.1") as client:
+        alice = {"Authorization": f"Bearer {tokens['alice']}"}
+        bob = {"Authorization": f"Bearer {tokens['bob']}"}
+        carol = {"Authorization": f"Bearer {tokens['carol']}"}
+
+        # alice retrieves via `get` -> auto-archived into the shared DB
+        fetched = client.post(
+            "/users/alice/api/get", json={"url": FULL_URL}, headers=alice
+        ).json()
+        assert fetched["ok"]
+        article_id = fetched["result"]["id"]
+
+        # bob and carol both see the article via archive_search and archive_get
+        for user_name, headers in (("bob", bob), ("carol", carol)):
+            search = client.post(
+                f"/users/{user_name}/api/archive_search",
+                json={"query": "fixture"},
+                headers=headers,
+            ).json()
+            assert search["ok"]
+            assert [hit["id"] for hit in search["result"]] == [article_id]
+            loaded = client.post(
+                f"/users/{user_name}/api/archive_get",
+                json={"article_id": article_id},
+                headers=headers,
+            ).json()
+            assert loaded["ok"]
+            assert loaded["result"]["id"] == article_id
+
+        # Non-FULL retrieval via `get` fails and does not pollute the shared archive
+        paywalled = client.post(
+            "/users/bob/api/get",
+            json={"url": "https://example.com/paywalled"},
+            headers=bob,
+        ).json()
+        assert not paywalled["ok"]
+        integrity = client.post(
+            "/users/carol/api/archive_integrity", json={}, headers=carol
+        ).json()
+        assert integrity["ok"]
+        assert integrity["result"]["ok"] is True
+        assert integrity["result"]["foreign_key_violations"] == 0
+
+
+def test_default_get_remains_transient_when_auto_archive_disabled(accounts, tmp_path):
+    app, tokens, _ = make_app(accounts, tmp_path)
+    with TestClient(app, base_url="http://127.0.0.1") as client:
+        alice = {"Authorization": f"Bearer {tokens['alice']}"}
+        fetched = client.post(
+            "/users/alice/api/get", json={"url": FULL_URL}, headers=alice
+        ).json()
+        assert fetched["ok"]
+        search = client.post(
+            "/users/alice/api/archive_search", json={"query": "fixture"}, headers=alice
+        ).json()
+        assert search["ok"]
+        assert search["result"] == []

@@ -24,10 +24,14 @@ missing controls and removed access never fall back to another person's login.
 Ask the owner to reconnect their selected subscription, or choose another offer.
 
 Saved articles, archive search, exports and request diagnostics belong to the
-reader. Owners cannot see recipients' archives through sharing, and recipients
-cannot see the owner's archive or diagnostics. Previously saved articles survive
-revocation and disconnect. Provider profiles, session updates, request limits,
-maintenance holds and disconnect barriers belong to the connection owner.
+reader by default. Owners cannot see recipients' archives through sharing, and
+recipients cannot see the owner's archive or diagnostics. Deployments that
+intentionally want one shared historic archive across all registered users may
+opt in via `NEWSCLIP_SHARED_ARCHIVE=1`, which shares `<NEWSCLIP_DATA_HOME>/archive.sqlite3`
+while keeping exports, sessions, profiles and diagnostics per-user. Previously
+saved articles survive revocation and disconnect. Provider profiles, session
+updates, request limits, maintenance holds and disconnect barriers belong to
+the connection owner.
 If a publisher refuses search during containment, the owner and all recipients
 share that pause; changing readers does not retry the refused connection. Search
 can resume when containment clears or its cooldown expires.

@@ -100,7 +100,12 @@ from .results import (
 )
 from .service import FederatedSearchPager, NewsclipService, _ordered_search_batch
 from .session_keeper import KeeperPolicy, KeeperResult
-from .tenancy import add_proxy_user, add_user, application_root, user_scope
+from .tenancy import (
+    add_proxy_user,
+    add_user,
+    archive_file_path,
+    user_scope,
+)
 
 Service = NewsclipService | NewsclipClient
 _CLIENT: ContextVar[NewsclipClient | None] = ContextVar(
@@ -1271,9 +1276,7 @@ def archive_restore(
             return client.archive_restore(source)
         if build_service is not _default_build_service:
             return build_service().archive_restore(source)
-        archive_path = (
-            application_root("NEWSCLIP_DATA_HOME", ".local/share") / "archive.sqlite3"
-        )
+        archive_path = archive_file_path()
         return ArchiveStore.restore_file(archive_path, source)
 
     _execute(

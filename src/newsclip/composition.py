@@ -94,6 +94,8 @@ from .session_keeper import CredentialBudget, KeeperPolicy, SessionKeeper
 from .sessions import ServingSessions, SessionStore
 from .tenancy import (
     application_root,
+    archive_file_path,
+    auto_archive_get_enabled,
     current_user,
     require_user,
     scope_path,
@@ -364,7 +366,9 @@ def _compose_service(
         timing_root = _timing_root(request_root)
         trace_root = _trace_root(request_root)
         data_root = _application_root("NEWSCLIP_DATA_HOME", ".local/share")
+        archive_path = archive_file_path()
         request_actor = current_user()
+    auto_archive_get = auto_archive_get_enabled()
     with user_scope(None):
         user_state_root = (
             _application_root("NEWSCLIP_STATE_HOME", ".local/state") / "users"
@@ -731,9 +735,7 @@ def _compose_service(
     session_store_holder.append(sessions)
     archive = None
     if include_archive:
-        archive = ArchiveStore(
-            data_root / "archive.sqlite3", registry=registry, extractor=extractor
-        )
+        archive = ArchiveStore(archive_path, registry=registry, extractor=extractor)
     construction_context = copy_context()
     service = NewsclipService(
         registry,
@@ -790,6 +792,8 @@ def _compose_service(
             _http_challenge_recorder(state_root, specs),
         ),
         transport_browser_first=pin_resolver.browser_first,
+        export_root=data_root / "exports",
+        auto_archive_get=auto_archive_get,
     )
     return service
 
