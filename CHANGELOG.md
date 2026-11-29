@@ -3,6 +3,17 @@
 All notable changes are recorded here. This project follows Semantic Versioning.
 Earlier releases are recorded in their release tags.
 
+## [2.6.0] - 2026-11-29
+
+### Added
+
+- Add opt-in `NEWSCLIP_SHARED_ARCHIVE_READONLY_PATH` (requiring `NEWSCLIP_SHARED_ARCHIVE=1`) to atomically publish a consistent `DELETE`-mode, group-readable (`0640`) SQLite snapshot at startup and after archive mutations for read-only cross-service consumers.
+
+### Upgrade
+
+- Action required: none (defaults to unset/off).
+- Rollback: compatible with 2.5.0; SQLite archive schema, sessions, account controls, and configuration formats are unchanged.
+
 ## [2.5.0] - 2026-11-29
 
 ### Added

@@ -87,3 +87,23 @@ def test_archive_and_auto_archive_env_flags_fail_closed(monkeypatch, tmp_path):
         monkeypatch.setenv("NEWSCLIP_AUTO_ARCHIVE_GET", invalid)
         with pytest.raises(ValueError, match="NEWSCLIP_AUTO_ARCHIVE_GET"):
             auto_archive_get_enabled()
+
+
+def test_shared_archive_readonly_path_requires_shared_archive(
+    tmp_path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from newsclip.tenancy import shared_archive_readonly_path
+
+    monkeypatch.delenv("NEWSCLIP_SHARED_ARCHIVE", raising=False)
+    monkeypatch.delenv("NEWSCLIP_SHARED_ARCHIVE_READONLY_PATH", raising=False)
+    assert shared_archive_readonly_path() is None
+
+    readonly_target = tmp_path / "shared-archive" / "archive.sqlite3"
+    monkeypatch.setenv("NEWSCLIP_SHARED_ARCHIVE_READONLY_PATH", str(readonly_target))
+    with pytest.raises(
+        ValueError, match="NEWSCLIP_SHARED_ARCHIVE_READONLY_PATH requires"
+    ):
+        shared_archive_readonly_path()
+
+    monkeypatch.setenv("NEWSCLIP_SHARED_ARCHIVE", "1")
+    assert shared_archive_readonly_path() == readonly_target

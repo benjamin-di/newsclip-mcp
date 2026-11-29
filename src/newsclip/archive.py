@@ -233,11 +233,19 @@ class ArchiveStore:
         extractor: ExtractionEngine | None = None,
         fault_hook: Callable[[str], None] | None = None,
         initialize: bool = True,
+        readonly_export_path: Path | None = None,
     ) -> None:
         self.path = Path(path)
         self._registry = registry
         self._extractor = extractor
         self._fault_hook = fault_hook
+        self._readonly_export_path = (
+            Path(readonly_export_path) if readonly_export_path is not None else None
+        )
+        if self._readonly_export_path is not None:
+            self._reject_archive_owned_destination(
+                self._readonly_export_path, operation="readonly export"
+            )
         if initialize:
             self._initialize()
 
@@ -383,12 +391,14 @@ class ArchiveStore:
             # timestamp that was deliberately deduplicated. The row was captured
             # inside this write transaction, so another writer cannot change the
             # operation's response after commit.
-            return saved_article
         except (sqlite3.Error, OSError, TypeError, ValueError) as error:
             raise PersistenceError("archive save failed") from error
         finally:
             connection.close()
             self._enforce_modes()
+        if saved_article is not None:
+            self._refresh_readonly_snapshot()
+        return saved_article
 
     def get(self, article_id: str) -> Article:
         connection = self._connect()
@@ -634,6 +644,7 @@ class ArchiveStore:
         finally:
             connection.close()
             self._enforce_modes()
+        self._refresh_readonly_snapshot()
 
     def integrity_check(self) -> ArchiveIntegrity:
         connection = self._connect()
@@ -816,6 +827,7 @@ class ArchiveStore:
             self._enforce_modes()
         if not self.integrity_check().ok:
             raise PersistenceError("restored archive failed integrity check")
+        self._refresh_readonly_snapshot()
 
     def export_markdown(self, article: Article, path: Path) -> Path:
         """Atomically export only the currently committed article revision."""
@@ -976,6 +988,73 @@ class ArchiveStore:
         finally:
             if lock is not None:
                 lock.__exit__(None, None, None)
+        self._refresh_readonly_snapshot()
+
+    def publish_readonly_snapshot(self) -> Path | None:
+        """Atomically publish a DELETE-mode, group-readable (0640) SQLite snapshot."""
+        if self._readonly_export_path is None:
+            return None
+        destination = self._readonly_export_path
+        self._reject_archive_owned_destination(destination, operation="readonly export")
+        if destination.is_symlink() or destination.parent.is_symlink():
+            raise PersistenceError(
+                "readonly snapshot destination must not be a symlink"
+            )
+        temporary: Path | None = None
+        source: sqlite3.Connection | None = None
+        target: sqlite3.Connection | None = None
+        lock = None
+        try:
+            destination.parent.mkdir(mode=0o750, parents=True, exist_ok=True)
+            os.chmod(destination.parent, 0o750)
+            lock = exclusive_lock(
+                self.path.parent / f".{self.path.name}.readonly-export.lock",
+                timeout_seconds=30,
+            )
+            lock.__enter__()
+            if destination.is_symlink():
+                raise PersistenceError(
+                    "readonly snapshot destination must not be a symlink"
+                )
+            descriptor, temporary_name = tempfile.mkstemp(
+                prefix=f".{destination.name}.",
+                suffix=".tmp",
+                dir=destination.parent,
+            )
+            temporary = Path(temporary_name)
+            os.close(descriptor)
+            source = self._connect()
+            target = sqlite3.connect(temporary)
+            source.backup(target)
+            target.execute("PRAGMA journal_mode=DELETE")
+            target.commit()
+            target.close()
+            target = None
+            with temporary.open("rb") as handle:
+                os.fsync(handle.fileno())
+            os.chmod(temporary, 0o640)
+            os.replace(temporary, destination)
+            temporary = None
+            os.chmod(destination, 0o640)
+            _fsync_directory(destination.parent)
+        except PersistenceError:
+            _discard_temporary(temporary)
+            raise
+        except (sqlite3.Error, OSError) as error:
+            _discard_temporary(temporary)
+            raise PersistenceError("readonly archive snapshot failed") from error
+        finally:
+            if target is not None:
+                target.close()
+            if source is not None:
+                source.close()
+            if lock is not None:
+                lock.__exit__(None, None, None)
+        return destination
+
+    def _refresh_readonly_snapshot(self) -> None:
+        if self._readonly_export_path is not None:
+            self.publish_readonly_snapshot()
 
     def _connect(self) -> sqlite3.Connection:
         try:

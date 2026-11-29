@@ -99,6 +99,7 @@ from .tenancy import (
     current_user,
     require_user,
     scope_path,
+    shared_archive_readonly_path,
     user_scope,
 )
 from .timing import (
@@ -735,7 +736,12 @@ def _compose_service(
     session_store_holder.append(sessions)
     archive = None
     if include_archive:
-        archive = ArchiveStore(archive_path, registry=registry, extractor=extractor)
+        archive = ArchiveStore(
+            archive_path,
+            registry=registry,
+            extractor=extractor,
+            readonly_export_path=shared_archive_readonly_path(),
+        )
     construction_context = copy_context()
     service = NewsclipService(
         registry,

@@ -1636,3 +1636,53 @@ def test_fts_query_normalizes_nfd_decomposed_unicode(tmp_path: Path) -> None:
     article, fetch, assessment, extraction = _accepted(unicode_fetch)
     store.save("ft", article, fetch, assessment, extraction)
     assert store.search(nfd_query) == [article]
+
+
+def test_readonly_snapshot_publishes_delete_mode_group_readable_copy(
+    tmp_path: Path,
+) -> None:
+    import os
+
+    live_path = tmp_path / "live" / "archive.sqlite3"
+    ro_dir = tmp_path / "shared-ro"
+    ro_path = ro_dir / "archive.sqlite3"
+
+    # Reject pointing the readonly export at the live archive itself.
+    with pytest.raises(PersistenceError, match="readonly export"):
+        _store(live_path, readonly_export_path=live_path)
+
+    # Reject symlinks at destination.
+    ro_dir.mkdir(mode=0o750)
+    decoy = tmp_path / "decoy.sqlite3"
+    decoy.write_bytes(b"")
+    ro_path.symlink_to(decoy)
+    with pytest.raises(PersistenceError, match="symlink"):
+        _store(live_path, readonly_export_path=ro_path)
+    ro_path.unlink()
+
+    store = _store(live_path, readonly_export_path=ro_path)
+    assert ro_path.is_file()
+    assert stat.S_IMODE(ro_dir.stat().st_mode) == 0o750
+    assert stat.S_IMODE(ro_path.stat().st_mode) == 0o640
+    assert not Path(f"{ro_path}-wal").exists()
+    assert not Path(f"{ro_path}-shm").exists()
+
+    # Save an article and verify snapshot updates and opens on a 0555/0444 mount.
+    article, fetch, assessment, extraction = _accepted()
+    store.save("ft", article, fetch, assessment, extraction)
+    assert stat.S_IMODE(ro_path.stat().st_mode) == 0o640
+
+    os.chmod(ro_path, 0o444)
+    os.chmod(ro_dir, 0o555)
+    try:
+        conn = sqlite3.connect(ro_path.as_uri() + "?mode=ro", uri=True)
+        try:
+            conn.execute("PRAGMA query_only=ON")
+            assert conn.execute("PRAGMA journal_mode").fetchone()[0].lower() == "delete"
+            rows = conn.execute("SELECT id, headline FROM articles").fetchall()
+            assert rows == [(article.id, article.headline)]
+        finally:
+            conn.close()
+    finally:
+        os.chmod(ro_dir, 0o750)
+        os.chmod(ro_path, 0o640)

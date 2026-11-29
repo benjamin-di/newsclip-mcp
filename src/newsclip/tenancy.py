@@ -54,6 +54,17 @@ def archive_file_path() -> Path:
     return application_root("NEWSCLIP_DATA_HOME", ".local/share") / "archive.sqlite3"
 
 
+def shared_archive_readonly_path() -> Path | None:
+    raw = os.environ.get("NEWSCLIP_SHARED_ARCHIVE_READONLY_PATH")
+    if raw is None or not raw.strip():
+        return None
+    if not shared_archive_enabled():
+        raise ValueError(
+            "NEWSCLIP_SHARED_ARCHIVE_READONLY_PATH requires NEWSCLIP_SHARED_ARCHIVE=1"
+        )
+    return Path(raw.strip()).expanduser()
+
+
 def require_user(value: str) -> str:
     if not isinstance(value, str) or _USER.fullmatch(value) is None:
         raise ValueError(

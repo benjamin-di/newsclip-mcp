@@ -105,7 +105,12 @@ Multi-user deployments isolate each user's SQLite archive by default. Setting
 `NEWSCLIP_SHARED_ARCHIVE=1` explicitly opts into one shared SQLite archive at
 `<NEWSCLIP_DATA_HOME>/archive.sqlite3` across all registered users of the
 instance while keeping Markdown exports, sessions, browser profiles, incidents
-and request diagnostics per-user.
+and request diagnostics per-user. Optionally setting
+`NEWSCLIP_SHARED_ARCHIVE_READONLY_PATH` (only valid when
+`NEWSCLIP_SHARED_ARCHIVE=1`) atomically publishes a consistent `DELETE`-mode,
+group-readable (`0640`) SQLite snapshot at startup and after each archive
+mutation so external read-only consumers can mount it `:ro` without touching
+live WAL/SHM sidecars.
 
 ## Optional account maintenance
 
