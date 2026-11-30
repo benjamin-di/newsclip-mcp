@@ -75,6 +75,14 @@ other secret stores. Do not pass credentials through MCP tools.
 
 `NEWSCLIP_CHALLENGE_MODE` defaults to `detect-only`. Set it to `auto` only for a
 process authorized to act on the provider's approved challenge surfaces.
+
+`NEWSCLIP_READ_CHALLENGE_MODE` scopes retrieval separately and falls back to
+`NEWSCLIP_CHALLENGE_MODE` when unset. Where reads are frequent, prefer
+`detect-only`: a read is bounded by the browser operation ceiling and the
+provider's readiness budget, one provider check can meet two challenges (search
+then fetch), and unattended renewal solves the promoted session anyway. Keep
+`auto` on the renewal, login and operator-login paths.
+
 `NEWSCLIP_VISION_PLANNER` selects an additional visual planner explicitly:
 
 - Unset: retain detection and require human action for image challenges.

@@ -512,7 +512,9 @@ def _compose_service(
                 )
                 for key in browser_providers
             },
-            challenge_mode=_read_path_challenge_mode(),
+            # Reads inherit the renewal mode unless the deployment scopes
+            # them; see _read_read_challenge_mode for why they differ.
+            challenge_mode=_read_read_challenge_mode(),
             require_virtual_display=True,
             retain_profile=retain_browser_profile,
             session_cookie_domains={
@@ -902,15 +904,32 @@ def _application_root(environment_name: str, fallback: str) -> Path:
     return application_root(environment_name, fallback)
 
 
-def _read_path_challenge_mode() -> ChallengeMode:
-    default = ChallengeMode.DETECT_ONLY
-    configured = os.environ.get("NEWSCLIP_CHALLENGE_MODE", default.value)
+def _challenge_mode_from(variable: str, default: ChallengeMode) -> ChallengeMode:
+    configured = os.environ.get(variable, default.value)
     try:
         return ChallengeMode(configured)
     except ValueError:
-        raise UsageError(
-            "NEWSCLIP_CHALLENGE_MODE must be 'auto' or 'detect-only'"
-        ) from None
+        raise UsageError(f"{variable} must be 'auto' or 'detect-only'") from None
+
+
+def _read_path_challenge_mode() -> ChallengeMode:
+    """Renewal and login mode: solving only where someone stands by or renews."""
+    return _challenge_mode_from("NEWSCLIP_CHALLENGE_MODE", ChallengeMode.DETECT_ONLY)
+
+
+def _read_read_challenge_mode() -> ChallengeMode:
+    """Retrieval mode, falling back to the renewal/login mode when unset.
+
+    Reads are far more frequent than renewals and run under the browser
+    operation ceiling with a short readiness budget, so a challenge held
+    there costs a whole retry and a check can hit two of them. Solving on
+    the read path stays an explicit per-deployment choice.
+    """
+    if "NEWSCLIP_READ_CHALLENGE_MODE" not in os.environ:
+        return _read_path_challenge_mode()
+    return _challenge_mode_from(
+        "NEWSCLIP_READ_CHALLENGE_MODE", ChallengeMode.DETECT_ONLY
+    )
 
 
 def _browser_launch_config(spec: ProviderSpec) -> BrowserLaunchConfig:

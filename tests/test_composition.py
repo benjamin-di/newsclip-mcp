@@ -516,7 +516,7 @@ def test_mcp_service_refuses_direct_operator_calls(monkeypatch, operation) -> No
         service.close()
 
 
-def test_read_path_challenge_mode_has_one_composition_kill_switch(
+def test_challenge_mode_defaults_reads_to_the_renewal_setting(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     service = build_service()
@@ -1360,18 +1360,32 @@ def test_keeper_is_wired_with_a_conforming_transport_drip(monkeypatch) -> None:
     assert drip._probe == service.probe_transport_candidate
 
 
-def test_keeper_and_reads_share_the_challenge_rollback_setting(monkeypatch, tmp_path):
+def test_read_challenge_mode_can_differ_from_the_keeper_setting(monkeypatch, tmp_path):
+    """An unset read mode follows the keeper; a set one scopes reads only."""
     from newsclip.composition import build_session_keeper
 
     monkeypatch.setenv("NEWSCLIP_STATE_HOME", str(tmp_path))
-    monkeypatch.setenv("NEWSCLIP_CHALLENGE_MODE", "detect-only")
+    monkeypatch.setenv("NEWSCLIP_CHALLENGE_MODE", "auto")
     service = build_auth_service()
     try:
         keeper = build_session_keeper(service)
-        assert keeper._challenge_mode is ChallengeMode.DETECT_ONLY
-        assert service._browser_retriever._challenge_mode is keeper._challenge_mode
+        assert keeper._challenge_mode is ChallengeMode.AUTO
+        assert service._browser_retriever._challenge_mode is ChallengeMode.AUTO
     finally:
         service.close()
+
+    monkeypatch.setenv("NEWSCLIP_READ_CHALLENGE_MODE", "detect-only")
+    scoped = build_auth_service()
+    try:
+        keeper = build_session_keeper(scoped)
+        assert keeper._challenge_mode is ChallengeMode.AUTO
+        assert scoped._browser_retriever._challenge_mode is ChallengeMode.DETECT_ONLY
+    finally:
+        scoped.close()
+
+    monkeypatch.setenv("NEWSCLIP_READ_CHALLENGE_MODE", "invalid")
+    with pytest.raises(UsageError, match="NEWSCLIP_READ_CHALLENGE_MODE"):
+        build_auth_service()
 
 
 def test_composed_service_logs_ft_http_challenges_and_reuters_rot(

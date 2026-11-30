@@ -3,6 +3,17 @@
 All notable changes are recorded here. This project follows Semantic Versioning.
 Earlier releases are recorded in their release tags.
 
+## [2.6.2] - 2026-12-01
+
+### Changed
+
+- Scope browser challenge solving to unattended renewal: the new `NEWSCLIP_READ_CHALLENGE_MODE` (falling back to `NEWSCLIP_CHALLENGE_MODE` when unset) lets a deployment keep `auto` for renewal and login while read paths only detect. A read runs under the browser operation ceiling and a short readiness budget and one provider check can meet two challenges, so holding a solve there cost a retry; unattended renewal solves the promoted session anyway.
+
+### Upgrade
+
+- Action required: none.
+- Rollback: compatible with 2.6.1.
+
 ## [2.6.1] - 2026-11-29
 
 ### Fixed
