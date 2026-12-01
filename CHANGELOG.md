@@ -3,6 +3,17 @@
 All notable changes are recorded here. This project follows Semantic Versioning.
 Earlier releases are recorded in their release tags.
 
+## [2.6.5] - 2026-12-01
+
+### Fixed
+
+- A Bloomberg session that is stale now falls through to a credential mint. A warm probe that met a teaser article used to raise the not-full failure, so unattended renewal repeated the same failing probe and never reached the mint; a stable teaser now counts as "this profile no longer serves full content" and releases the attempt. The teaser is also conclusive for the readiness sampler, so a mint's own verification fails immediately instead of waiting it out.
+
+### Upgrade
+
+- Action required: none.
+- Rollback: compatible with 2.6.4.
+
 ## [2.6.4] - 2026-12-01
 
 ### Fixed

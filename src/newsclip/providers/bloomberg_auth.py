@@ -646,10 +646,15 @@ class BloombergAcquisitionAdapter:
                 on_proof(proof)
         if proof.stabilized and proof.verified and proof.paid_auth_cookie_present:
             return proof.fetch
+        # A warm probe asks one question: does this retained profile still
+        # serve full content? An auth wall and a stable teaser both answer no,
+        # and both are the signal to spend an attempt. Raising keeps the
+        # keeper repeating the same probe and never minting, which is how a
+        # stale Bloomberg session used to park unhealed.
         if (
             allow_auth_required
             and proof.stabilized
-            and proof.access_state is AccessState.AUTH_REQUIRED
+            and proof.access_state in {AccessState.AUTH_REQUIRED, AccessState.TEASER}
         ):
             return None
         if proof.access_state is AccessState.BLOCKED:
@@ -785,9 +790,12 @@ class BloombergAcquisitionAdapter:
             extraction,
             assessment,
         )
+        # A teaser is as conclusive as an auth wall: the body will not grow,
+        # and waiting out the sampler only delays the mint decision.
         conclusive = (
             completeness.complete
             or assessment.access_state is AccessState.AUTH_REQUIRED
+            or assessment.access_state is AccessState.TEASER
         )
         fingerprint = hashlib.sha256(
             (assessment.access_state.value + "\0" + extraction.body_markdown).encode(

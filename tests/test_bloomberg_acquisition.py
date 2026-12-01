@@ -508,9 +508,7 @@ def test_bloomberg_profile_rehydrate_waits_for_delayed_full_dom(
     assert secrets.fields == []
 
 
-def test_bloomberg_paid_teaser_preserves_authority_as_inconclusive(
-    tmp_path: Path,
-) -> None:
+def test_bloomberg_paid_teaser_lets_a_warm_probe_mint(tmp_path: Path) -> None:
     teaser = _snapshot_with_full_bootstrap("teaser.html")
 
     class TeaserPage(FullPage):
@@ -524,16 +522,15 @@ def test_bloomberg_paid_teaser_preserves_authority_as_inconclusive(
 
     secrets = FakeSecrets()
 
-    with pytest.raises(AcquisitionFailure) as caught:
-        _adapter(tmp_path, secrets=secrets).rehydrate_profile(
-            TeaserBrowser(),
-            account_key="default",
-            challenge_mode=ChallengeMode.DETECT_ONLY,
-        )
+    candidate = _adapter(tmp_path, secrets=secrets).rehydrate_profile(
+        TeaserBrowser(),
+        account_key="default",
+        challenge_mode=ChallengeMode.DETECT_ONLY,
+    )
 
-    assert caught.value.outcome is MintOutcome.TIMEOUT
-    assert caught.value.evidence.stage is MintFailureStage.PAID_PROBE
-    assert caught.value.evidence.category is MintFailureCategory.ARTICLE_NOT_FULL
+    # No candidate, no secrets: the caller may now spend an attempt instead of
+    # repeating the same probe forever.
+    assert candidate is None
     assert secrets.fields == []
 
 
@@ -2763,7 +2760,7 @@ def test_paid_probe_records_why_its_readiness_sampler_stopped(
     assert browser.readiness_terminals[0]["word_count"] > 250
 
 
-def test_paid_probe_records_a_non_promotable_readiness_terminal(
+def test_paid_probe_records_a_teaser_readiness_terminal(
     tmp_path: Path,
 ) -> None:
     browser = _paid_proof_browser((FIXTURES / "teaser.html").read_bytes())
@@ -2774,7 +2771,9 @@ def test_paid_probe_records_a_non_promotable_readiness_terminal(
     assert caught.value.evidence.category is MintFailureCategory.ARTICLE_NOT_FULL
     assert len(browser.readiness_terminals) == 1
     terminal = browser.readiness_terminals[0]
-    assert terminal["state"] is ReadinessTerminalState.NON_PROMOTABLE_TIMEOUT
+    # A stable teaser is conclusive now: it fails a mint's own verification
+    # immediately instead of waiting out the sampler first.
+    assert terminal["state"] is ReadinessTerminalState.STABILIZED
     assert terminal["content_change_count"] == 0
 
 
