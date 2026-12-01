@@ -91,6 +91,7 @@ from .providers.registry import ProviderRegistry
 from .recovery import RecoveryStore
 from .service import NewsclipService
 from .session_keeper import CredentialBudget, KeeperPolicy, SessionKeeper
+from .session_lifetimes import SessionLifetimeStore
 from .sessions import ServingSessions, SessionStore
 from .tenancy import (
     application_root,
@@ -258,6 +259,7 @@ def build_session_keeper(
             probe=sessions.probe_transport_candidate,
         ),
         http_challenges=build_http_challenge_store(),
+        session_lifetimes=build_session_lifetime_store(),
     )
 
 
@@ -288,6 +290,13 @@ def build_http_challenge_store() -> HttpChallengeStore:
 
     state_root = _application_root("NEWSCLIP_STATE_HOME", ".local/state")
     return HttpChallengeStore(state_root / "http-challenges")
+
+
+def build_session_lifetime_store() -> SessionLifetimeStore:
+    """The shared log of how long a publisher issues a verified session for."""
+
+    state_root = _application_root("NEWSCLIP_STATE_HOME", ".local/state")
+    return SessionLifetimeStore(state_root / "session-lifetimes")
 
 
 def _session_evidence_target(provider: str) -> str | None:
@@ -512,6 +521,20 @@ def _compose_service(
                 )
                 for key in browser_providers
             },
+            # Detect-only reads still run the passive mechanics: they clear
+            # themselves in seconds and cost no planner call.
+            passive_challenge_resolvers={
+                key: build_challenge_resolver(
+                    BUILTIN_PROVIDER_REGISTRATIONS[key].passive_challenge_vendors,
+                    passive_vendors=BUILTIN_PROVIDER_REGISTRATIONS[
+                        key
+                    ].passive_challenge_vendors,
+                    detector=detect_challenge_for_reads,
+                )
+                for key in browser_providers
+                if BUILTIN_PROVIDER_REGISTRATIONS[key].passive_challenge_vendors
+            },
+            challenge_events=_browser_challenge_recorder(state_root, specs),
             # Reads inherit the renewal mode unless the deployment scopes
             # them; see _read_read_challenge_mode for why they differ.
             challenge_mode=_read_read_challenge_mode(),
@@ -885,6 +908,40 @@ def _http_challenge_recorder(
         profile = served_by if served_by in HTTP_IMPERSONATION_PROFILES else None
         with suppress(Exception):
             store.record(provider_key, profile=profile)
+
+    return record
+
+
+def _browser_challenge_recorder(
+    state_root: Path,
+    specs: Mapping[str, ProviderSpec],
+) -> Callable[[str, str, str, str, float], None]:
+    """Log browser-path challenge outcomes so a solve rate can be measured.
+
+    Same store as the HTTP-fallback records: one place per provider, health
+    already summarises it, and neither writer may break the read it rides on.
+    """
+
+    store = HttpChallengeStore(state_root / "http-challenges")
+
+    def record(
+        provider_key: str,
+        vendor: str,
+        outcome: str,
+        mode: str,
+        seconds: float,
+    ) -> None:
+        if provider_key not in specs:
+            return
+        with suppress(Exception):
+            store.record(
+                provider_key,
+                profile=None,
+                vendor=vendor,
+                outcome="blocked" if outcome == "blocked" else "cleared",
+                mode=mode,
+                seconds=seconds,
+            )
 
     return record
 

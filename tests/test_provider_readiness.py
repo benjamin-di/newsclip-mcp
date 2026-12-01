@@ -169,6 +169,11 @@ def test_external_planner_needs_no_local_cli(monkeypatch) -> None:
     from newsclip.models import LoginRequirement
 
     monkeypatch.setenv("NEWSCLIP_VISION_PLANNER", "example_backend:build_planner")
+    monkeypatch.setitem(
+        __import__("sys").modules,
+        "example_backend",
+        SimpleNamespace(build_planner=lambda: SimpleNamespace(ready=lambda: True)),
+    )
     monkeypatch.setenv("OP_SERVICE_ACCOUNT_TOKEN", "synthetic-secret")
     monkeypatch.setattr(
         readiness, "which", lambda name: "/fixture/bin" if name == "op" else None

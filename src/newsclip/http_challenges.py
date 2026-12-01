@@ -38,6 +38,13 @@ class HttpChallengeEvent(FrozenModel):
     profile: str | None = Field(
         default=None, min_length=1, max_length=64, pattern=r"^[a-z][a-z0-9_]*$"
     )
+    #: How a browser-path challenge ended, so a solve rate can be measured
+    #: instead of inferred. Absent on the HTTP-fallback records that predate it.
+    vendor: str | None = Field(default=None, max_length=32)
+    outcome: Literal["cleared", "blocked"] | None = None
+    #: The mode the resolution ran under ("auto" or "passive").
+    mode: str | None = Field(default=None, max_length=16)
+    seconds: float | None = Field(default=None, ge=0)
 
 
 class HttpChallengeLog(FrozenModel):
@@ -53,6 +60,9 @@ class HttpChallengeSummary(FrozenModel):
     last_at: AwareDatetime
     last_24h: int = Field(ge=0)
     last_7d: int = Field(ge=0)
+    #: Browser-path resolutions only, so a solve rate has a denominator.
+    cleared_7d: int = Field(default=0, ge=0)
+    blocked_7d: int = Field(default=0, ge=0)
 
 
 class HttpChallengeStore:
@@ -69,8 +79,17 @@ class HttpChallengeStore:
         self._utc_now = utc_now or (lambda: datetime.now(UTC))
         self._lock_timeout_seconds = lock_timeout_seconds
 
-    def record(self, provider: str, *, profile: str | None) -> None:
-        """Append one refusal. Unreadable prior state is replaced, not honored."""
+    def record(
+        self,
+        provider: str,
+        *,
+        profile: str | None,
+        vendor: str | None = None,
+        outcome: Literal["cleared", "blocked"] | None = None,
+        mode: str | None = None,
+        seconds: float | None = None,
+    ) -> None:
+        """Append one observation. Unreadable prior state is replaced, not honored."""
 
         path = self._path(provider)
         now = self._utc_now()
@@ -88,7 +107,16 @@ class HttpChallengeStore:
                     for event in (prior.events if prior is not None else ())
                     if now - RETENTION <= event.at <= now
                 ]
-                kept.append(HttpChallengeEvent(at=now, profile=profile))
+                kept.append(
+                    HttpChallengeEvent(
+                        at=now,
+                        profile=profile,
+                        vendor=vendor,
+                        outcome=outcome,
+                        mode=mode,
+                        seconds=seconds,
+                    )
+                )
                 log = HttpChallengeLog(
                     provider=provider, events=tuple(kept[-_MAX_EVENTS:])
                 )
@@ -120,6 +148,8 @@ class HttpChallengeStore:
             last_at=latest.at,
             last_24h=sum(1 for event in recent if now - event.at <= timedelta(days=1)),
             last_7d=len(recent),
+            cleared_7d=sum(1 for event in recent if event.outcome == "cleared"),
+            blocked_7d=sum(1 for event in recent if event.outcome == "blocked"),
         )
 
     def count_since(self, provider: str, since: datetime) -> int:

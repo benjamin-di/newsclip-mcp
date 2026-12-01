@@ -81,7 +81,18 @@ process authorized to act on the provider's approved challenge surfaces.
 `detect-only`: a read is bounded by the browser operation ceiling and the
 provider's readiness budget, one provider check can meet two challenges (search
 then fetch), and unattended renewal solves the promoted session anyway. Keep
-`auto` on the renewal, login and operator-login paths.
+`auto` on the renewal, login and operator-login paths. Detect-only reads still
+run the *passive* mechanics (JavaScript interstitial, device check): they clear
+themselves in seconds and cost no planner, so only an interactive surface
+stops the read.
+
+Credential readiness runs before the day's single submission, so it exercises
+what the mint will actually use rather than trusting configuration: the
+credential reader's backend must answer (the Connect relay is asked for its
+vault list), a configured planner factory must report itself ready, and the
+minting path must be in `auto`. A missing item is reported (`credential_relay`,
+`vision_planner`, `challenge_solving`) and the keeper escalates to a person
+instead of spending the attempt.
 
 `NEWSCLIP_VISION_PLANNER` selects an additional visual planner explicitly:
 

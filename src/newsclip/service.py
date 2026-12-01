@@ -613,6 +613,16 @@ class NewsclipService:
                 )
         return self.own_session_status(provider_key)
 
+    def session_lifetime_seconds(self, provider_key: str) -> float | None:
+        """Seconds until the stored session's earliest cookie expires, if any.
+
+        Optional on the manager, because it is measurement only and a test
+        double or a remote session source need not implement it.
+        """
+
+        measure = getattr(self._session_manager(), "session_lifetime_seconds", None)
+        return measure(provider_key) if callable(measure) else None
+
     def session_checkpoint(
         self,
         provider_key: str,

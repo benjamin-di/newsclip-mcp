@@ -23,6 +23,7 @@ from .provider_check import (
 )
 from .provider_guard import ProviderGuardPersistenceError
 from .provider_keys import PROVIDER_KEY_PATTERN
+from .session_lifetimes import SessionLifetimeError, SessionLifetimeSummary
 from .transport_pins import TransportPinError, TransportPinState
 
 _SERVING_EVIDENCE_MAX_AGE = timedelta(hours=30)
@@ -46,6 +47,7 @@ class HealthStateError(StrEnum):
     HOLD_UNREADABLE = "hold_unreadable"
     TRANSPORT_PIN_UNREADABLE = "transport_pin_unreadable"
     HTTP_CHALLENGES_UNREADABLE = "http_challenges_unreadable"
+    SESSION_LIFETIME_UNREADABLE = "session_lifetime_unreadable"
     RECOVERY_UNREADABLE = "recovery_unreadable"
 
 
@@ -115,6 +117,8 @@ class ProviderHealth(FrozenModel):
     #: HTTP fingerprint is aging. None for providers outside that path or
     #: with nothing refused in the window.
     http_challenges: dict[str, Any] | None = None
+    #: How long the publisher has actually been issuing fresh sessions for.
+    session_lifetime: dict[str, Any] | None = None
     #: Local state dimensions that could not be read. One damaged provider
     #: remains visible and does not suppress the rest of the fleet.
     state_errors: tuple[HealthStateError, ...] = ()
@@ -150,6 +154,7 @@ def collect_fleet_health(
         build_provider_guard,
         build_registry,
         build_session_keeper,
+        build_session_lifetime_store,
         build_transport_pin_store,
     )
     from .providers.builtins import BUILTIN_PROVIDER_REGISTRATIONS
@@ -160,6 +165,7 @@ def collect_fleet_health(
         defense = build_defense_state()
         pins = build_transport_pin_store()
         http_challenge_log = build_http_challenge_store()
+        lifetime_log = build_session_lifetime_store()
         entries: list[ProviderHealth] = []
         registry = build_registry()
         for provider in sorted(registry, key=lambda item: item.key):
@@ -205,11 +211,16 @@ def collect_fleet_health(
                     state_errors.append(HealthStateError.TRANSPORT_PIN_UNREADABLE)
 
             http_challenges: HttpChallengeSummary | None = None
-            if session_backed and provider.capabilities.retrieval_transport == "http":
+            session_lifetime: SessionLifetimeSummary | None = None
+            if session_backed:
                 try:
                     http_challenges = http_challenge_log.summary(key)
                 except HttpChallengeError:
                     state_errors.append(HealthStateError.HTTP_CHALLENGES_UNREADABLE)
+                try:
+                    session_lifetime = lifetime_log.summary(key)
+                except SessionLifetimeError:
+                    state_errors.append(HealthStateError.SESSION_LIFETIME_UNREADABLE)
 
             defense_active = _defense_is_active(record, now=now)
             serving_state_unreadable = any(
@@ -298,6 +309,11 @@ def collect_fleet_health(
                     http_challenges=(
                         http_challenges.model_dump(mode="json")
                         if http_challenges is not None
+                        else None
+                    ),
+                    session_lifetime=(
+                        session_lifetime.model_dump(mode="json")
+                        if session_lifetime is not None
                         else None
                     ),
                     readiness_missing=(

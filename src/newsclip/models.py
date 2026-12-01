@@ -452,6 +452,12 @@ class SearchResponse(FrozenModel):
 
 class LoginRequirement(StrEnum):
     CREDENTIAL_READER = "credential_reader"
+    #: The configured reader's backend is unreachable or refuses the identity.
+    CREDENTIAL_RELAY = "credential_relay"
+    #: The configured planner factory cannot start a request now.
+    VISION_PLANNER = "vision_planner"
+    #: The login can meet a challenge but the mode stops instead of solving.
+    CHALLENGE_SOLVING = "challenge_solving"
     MAIL_GATEWAY = "mail_gateway"
     OP_CLI = "op_cli"
     OP_SERVICE_TOKEN = "op_service_token"

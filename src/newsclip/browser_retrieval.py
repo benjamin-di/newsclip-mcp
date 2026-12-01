@@ -271,6 +271,8 @@ class PatchrightBrowserRetriever:
         | None = None,
         launch_configs: Mapping[str, BrowserLaunchConfig] | None = None,
         challenge_resolvers: Mapping[str, ChallengeResolver] | None = None,
+        passive_challenge_resolvers: Mapping[str, ChallengeResolver] | None = None,
+        challenge_events: (Callable[[str, str, str, str, float], None] | None) = None,
         challenge_mode: ChallengeMode = ChallengeMode.DETECT_ONLY,
         require_virtual_display: bool = False,
         retain_profile: bool = True,
@@ -319,6 +321,19 @@ class PatchrightBrowserRetriever:
                     f"missing={sorted(missing_resolvers)}, "
                     f"unused={sorted(unused_resolvers)}"
                 )
+        # Providers whose approved mechanics include a passive one get a
+        # second resolver restricted to it, so detect-only reads still wait out
+        # a JS interstitial instead of failing the request over it.
+        self._passive_challenge_resolvers = dict(passive_challenge_resolvers or {})
+        unused_passive = (
+            self._passive_challenge_resolvers.keys() - self._policies.keys()
+        )
+        if unused_passive:
+            raise ValueError(
+                "browser passive challenge configuration mismatch: "
+                f"unused={sorted(unused_passive)}"
+            )
+        self._challenge_events = challenge_events
         self._challenge_mode = challenge_mode
         self._require_virtual_display = require_virtual_display
         self._retain_profile = retain_profile
@@ -1167,7 +1182,16 @@ class PatchrightBrowserRetriever:
         resolver = self._challenge_resolvers.get(provider)
         if resolver is None:
             return ChallengeResolutionStatus.NOT_PRESENT
-        resolution = resolver.resolve(browser, self._challenge_mode)
+        mode = self._challenge_mode
+        label = "auto"
+        passive = self._passive_challenge_resolvers.get(provider)
+        if mode is ChallengeMode.DETECT_ONLY and passive is not None:
+            # Waiting a few seconds is what clears these, and it needs no
+            # planner or budget, so detect-only uses them rather than raising.
+            resolver, mode, label = passive, ChallengeMode.AUTO, "passive"
+        started = self._monotonic_clock()
+        resolution = resolver.resolve(browser, mode)
+        self._record_challenge(provider, resolution, label, started)
         if resolution.status is ChallengeResolutionStatus.BLOCKED:
             reason = (
                 resolution.reason.value if resolution.reason is not None else "unknown"
@@ -1186,6 +1210,39 @@ class PatchrightBrowserRetriever:
                 ).reason_code,
             )
         return resolution.status
+
+    def _record_challenge(
+        self,
+        provider: str,
+        resolution: object,
+        label: str,
+        started: float,
+    ) -> None:
+        """Report one resolved challenge so a solve rate can be counted.
+
+        Only a detected surface is reported: ``NOT_PRESENT`` is most reads and
+        would drown the log. Telemetry never fails the read it rides on.
+        """
+
+        if self._challenge_events is None:
+            return
+        detection = getattr(resolution, "detection", None)
+        status = getattr(resolution, "status", None)
+        if detection is None or status is ChallengeResolutionStatus.NOT_PRESENT:
+            return
+        outcome = (
+            "blocked" if status is ChallengeResolutionStatus.BLOCKED else "cleared"
+        )
+        try:
+            self._challenge_events(
+                provider,
+                detection.vendor.value,
+                outcome,
+                label,
+                max(0.0, self._monotonic_clock() - started),
+            )
+        except Exception:
+            return
 
     def _launch(self, profile_ref: str):
         if self._context_factory is not None:

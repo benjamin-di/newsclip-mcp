@@ -468,6 +468,11 @@ class FTAcquisitionAdapter:
         account_key: str,
         challenge_mode: ChallengeMode,
     ) -> FlowCandidate:
+        # The mint drops ftsession* from the live profile before it knows
+        # whether it can finish. Keep the retired ones so an infrastructure
+        # failure that never reached the publisher can put them back instead
+        # of leaving the profile with nothing.
+        retired = self._session_cookies(browser)
         try:
             return self._mint_credentials(
                 browser,
@@ -475,19 +480,54 @@ class FTAcquisitionAdapter:
                 challenge_mode=challenge_mode,
             )
         except AcquisitionFailure:
+            self._restore_session_cookies(browser, retired)
             raise
         except LoginInfrastructureError as error:
+            self._restore_session_cookies(browser, retired)
             raise _failure(
                 MintOutcome.INFRASTRUCTURE_ERROR,
                 MintFailureStage.CREDENTIAL,
                 MintFailureCategory.SECRET_DELIVERY_FAILED,
             ) from error
         except Exception as error:
+            self._restore_session_cookies(browser, retired)
             raise _failure(
                 MintOutcome.INFRASTRUCTURE_ERROR,
                 MintFailureStage.CREDENTIAL,
                 MintFailureCategory.INFRASTRUCTURE,
             ) from error
+
+    def _session_cookies(self, browser: AuthBrowserSession) -> list[dict[str, object]]:
+        """The provider's session cookies as the page currently holds them."""
+
+        try:
+            existing = browser.cookies()
+        except Exception:
+            return []
+        return [
+            cookie
+            for cookie in existing
+            if any(
+                str(cookie.get("name") or "").lower().startswith(prefix)
+                for prefix in self._session_cookie_prefixes
+            )
+        ]
+
+    def _restore_session_cookies(
+        self, browser: AuthBrowserSession, cookies: list[dict[str, object]]
+    ) -> None:
+        """Put retired session cookies back when the attempt minted no new one.
+
+        Only restores while the profile holds no ftsession* cookie: a mint that
+        already received a fresh pair must keep it, not mix the two.
+        """
+
+        if not cookies or self._session_cookies(browser):
+            return
+        try:
+            browser.replace_cookies([*browser.cookies(), *cookies])
+        except Exception:
+            return
 
     def _mint_credentials(
         self,

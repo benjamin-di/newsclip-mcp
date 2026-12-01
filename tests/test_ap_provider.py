@@ -189,7 +189,18 @@ def _fetch(body: bytes, *, status: int = 200) -> RawFetch:
     )
 
 
-def _entry(url: str, title: str, published: datetime | None) -> str:
+def _entry(
+    url: str,
+    title: str,
+    published: datetime | None,
+    *,
+    language: str | None = "eng",
+) -> str:
+    news_publication = (
+        f"<news:publication><news:language>{language}</news:language></news:publication>"
+        if language is not None
+        else ""
+    )
     news_title = f"<news:title>{title}</news:title>" if title else ""
     news_published = (
         f"<news:publication_date>{published.isoformat()}</news:publication_date>"
@@ -197,7 +208,7 @@ def _entry(url: str, title: str, published: datetime | None) -> str:
         else ""
     )
     return (
-        f"<url><loc>{url}</loc><news:news>{news_title}{news_published}"
+        f"<url><loc>{url}</loc><news:news>{news_publication}{news_title}{news_published}"
         "</news:news></url>"
     )
 
@@ -379,10 +390,116 @@ def test_sitemap_entry_schema_is_strict() -> None:
     with pytest.raises(ProviderContractError, match="entry schema"):
         ApProvider().search(missing_published, None, "judge", SearchFilters())
 
+    missing_language = SitemapHttp()
+    missing_language.body = _sitemap(
+        [_entry(ARTICLE_URL, "Judge rules", NOW - timedelta(minutes=1), language=None)]
+    )
+    with pytest.raises(ProviderContractError, match="entry schema"):
+        ApProvider().search(missing_language, None, "judge", SearchFilters())
+
+    published_iso = (NOW - timedelta(minutes=1)).isoformat()
+    duplicate_language = SitemapHttp()
+    duplicate_language.body = _sitemap(
+        [
+            f"<url><loc>{ARTICLE_URL}</loc><news:news>"
+            "<news:publication><news:language>eng</news:language>"
+            "<news:language>spa</news:language></news:publication>"
+            "<news:title>Judge rules</news:title>"
+            f"<news:publication_date>{published_iso}</news:publication_date>"
+            "</news:news></url>"
+        ]
+    )
+    with pytest.raises(ProviderContractError, match="entry schema"):
+        ApProvider().search(duplicate_language, None, "judge", SearchFilters())
+
     wrong_root = SitemapHttp()
     wrong_root.body = b"<changed/>"
     with pytest.raises(ProviderContractError, match="root schema"):
         ApProvider().search(wrong_root, None, "judge", SearchFilters())
+
+
+def test_search_filters_to_english_language_codes() -> None:
+    spa_url = "https://apnews.com/article/grid-warning-es-" + "c" * 32
+    en_url = "https://apnews.com/article/grid-warning-en-" + "d" * 32
+    en_us_url = "https://apnews.com/article/grid-warning-enus-" + "e" * 32
+    enm_url = "https://apnews.com/article/grid-warning-enm-" + "f" * 32
+    http = SitemapHttp()
+    http.body = _sitemap(
+        [
+            _entry(
+                spa_url,
+                "Grid warning en espanol",
+                NOW - timedelta(minutes=1),
+                language="spa",
+            ),
+            _entry(
+                enm_url,
+                "Grid warning middle english code",
+                NOW - timedelta(minutes=2),
+                language="enm",
+            ),
+            _entry(
+                en_url,
+                "Grid warning two letter code",
+                NOW - timedelta(minutes=10),
+                language="en",
+            ),
+            _entry(
+                en_us_url,
+                "Grid warning region tag",
+                NOW - timedelta(minutes=20),
+                language="en-US",
+            ),
+            _entry(
+                SECOND_URL,
+                "Grid warning three letter code",
+                NOW - timedelta(minutes=30),
+                language="ENG",
+            ),
+        ]
+    )
+
+    results = ApProvider().search(http, None, "grid warning", SearchFilters())
+
+    assert [str(result.url) for result in results] == [en_url, en_us_url, SECOND_URL]
+
+
+def test_search_coverage_start_ignores_non_english_articles() -> None:
+    older_spa_url = "https://apnews.com/article/older-spanish-" + "c" * 32
+    http = SitemapHttp()
+    http.body = _sitemap(
+        [
+            *_default_entries(),
+            _entry(
+                older_spa_url,
+                "Older Spanish story",
+                NOW - timedelta(days=5),
+                language="spa",
+            ),
+        ]
+    )
+
+    page = ApProvider().search_page(http, None, "grid warning", SearchFilters())
+
+    assert page.coverage_start == NOW - timedelta(hours=30)
+
+
+def test_search_fails_closed_when_sitemap_has_no_english_articles() -> None:
+    spa_url = "https://apnews.com/article/solo-spanish-" + "c" * 32
+    http = SitemapHttp()
+    http.body = _sitemap(
+        [
+            _entry(
+                spa_url,
+                "Solo Spanish story",
+                NOW - timedelta(minutes=5),
+                language="spa",
+            ),
+        ]
+    )
+
+    with pytest.raises(ProviderContractError, match="language"):
+        ApProvider().search(http, None, "spanish", SearchFilters())
 
 
 def test_sitemap_transport_failures_are_typed() -> None:

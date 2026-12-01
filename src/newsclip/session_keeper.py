@@ -71,6 +71,7 @@ from .provider_guard import (
 from .provider_keys import PROVIDER_KEY_PATTERN, is_provider_key
 from .recovery import RecoveryBusyError, RecoveryRecord, RecoveryStore
 from .results import classify_error
+from .session_lifetimes import SessionLifetimeStore
 
 _MAX_BUDGET_BYTES = 64 * 1024
 _CREDENTIAL_MINT_NOT_PERMITTED = "credential_mint_not_permitted"
@@ -256,6 +257,15 @@ class KeeperResult(FrozenModel):
         }:
             return False
         if self.action in _ATTENTION_ACTIONS:
+            return True
+        # A cooldown normally means "wait" and is deliberately quiet. Over a
+        # session that is no longer verified it does not: the provider is dead
+        # until the cooldown ends, and the dead-man's switch would otherwise go
+        # green while nothing can serve.
+        if self.action is KeeperAction.COOLDOWN and self.status in {
+            SessionStatus.REQUIRED,
+            SessionStatus.COOLDOWN,
+        }:
             return True
         return (
             self.recovery is not None and self.recovery.status is RecoveryStatus.FAILED
@@ -626,6 +636,8 @@ class _Sessions(Protocol):
 
     def session_status(self, provider_key: str) -> SessionHealth: ...
 
+    def session_lifetime_seconds(self, provider_key: str) -> float | None: ...
+
     def recovery_generation(self, provider_key: str) -> UUID | None: ...
 
     def validate_recovery_url(self, provider_key: str, url: str) -> None: ...
@@ -700,6 +712,7 @@ class SessionKeeper:
         recovery_store: RecoveryStore | None = None,
         transport_pins: _TransportDrip | None = None,
         http_challenges: _HttpChallenges | None = None,
+        session_lifetimes: SessionLifetimeStore | None = None,
         challenge_mode: ChallengeMode = ChallengeMode.AUTO,
     ) -> None:
         self._guard = guard
@@ -716,6 +729,7 @@ class SessionKeeper:
         # the watch behaves exactly as it did before R8.
         self._transport_pins = transport_pins
         self._http_challenges = http_challenges
+        self._session_lifetimes = session_lifetimes
 
     def _result(
         self,
@@ -1815,6 +1829,7 @@ class SessionKeeper:
                 credential_attempt=credential_attempt,
                 reason_code=_VERIFICATION_UNRESOLVED,
             )
+        self._record_lifetime(provider)
         return self._result(
             provider=provider,
             action=KeeperAction.RENEWED,
@@ -1822,6 +1837,18 @@ class SessionKeeper:
             stale=True,
             credential_attempt=credential_attempt,
         ).model_copy(update={"session_proof_verified": True})
+
+    def _record_lifetime(self, provider: str) -> None:
+        """Store how long the publisher actually issued this session for."""
+
+        if self._session_lifetimes is None:
+            return
+        try:
+            seconds = self._sessions.session_lifetime_seconds(provider)
+            if seconds is not None:
+                self._session_lifetimes.record(provider, seconds)
+        except Exception:
+            return
 
     def _credentials_usable(self, provider: str) -> bool:
         """Report whether this host could complete the login at all.

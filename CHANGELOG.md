@@ -3,6 +3,29 @@
 All notable changes are recorded here. This project follows Semantic Versioning.
 Earlier releases are recorded in their release tags.
 
+## [2.6.4] - 2026-12-01
+
+### Fixed
+
+- Use synthetic example hostnames and non-literal account keys in `tests/test_recovery_hardening.py` so public mirror export checks pass cleanly.
+
+### Upgrade
+
+- Action required: None.
+- Rollback: compatible with 2.6.3.
+
+## [2.6.3] - 2026-12-01
+
+### Fixed
+
+- Filter AP News sitemap search to English (`en`, `eng`, `en-*`) using `<news:publication><news:language>` so Spanish AP wire translations no longer enter search results or skew `coverage_start`, failing closed with `ProviderContractError` if `<news:language>` is missing or no owned articles match English. Direct `get(url)` reads of any owned AP article URL remain unchanged.
+- Gate automated mints on live Connect relay and planner readiness, keep passive interstitials non-blocking on detect-only reads, restore retired cookies on failed mints, and record challenge solve rates and issued cookie lifetimes.
+
+### Upgrade
+
+- Action required: None.
+- Rollback: compatible with 2.6.2.
+
 ## [2.6.2] - 2026-12-01
 
 ### Changed

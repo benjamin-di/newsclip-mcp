@@ -344,6 +344,26 @@ class SessionStore:
             raise SessionRequiredError(f"{provider} session is not verified")
         return artifact
 
+    def session_lifetime_seconds(
+        self, provider: str, account_key: str = "default"
+    ) -> float | None:
+        """Seconds until the earliest stored cookie expires, when it says so.
+
+        Measurement only: the renewal policy decides, and many cookies are
+        session-scoped with no expiry at all, which is why this can be None.
+        """
+
+        stored = self._load(provider, account_key)
+        artifact = stored.artifact if stored is not None else None
+        if artifact is None:
+            return None
+        expiries = [
+            cookie.expires for cookie in artifact.cookies if cookie.expires is not None
+        ]
+        if not expiries:
+            return None
+        return max(0.0, min(expiries) - self._now().timestamp())
+
     def mark_required(
         self,
         provider: str,

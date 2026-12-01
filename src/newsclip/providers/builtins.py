@@ -91,6 +91,7 @@ for _key, _factory in _AUTH_FACTORIES.items():
             _key,
             require_vision=_key == "ft",
             require_native_input=_key == "bloomberg",
+            require_challenge_solving=True,
         ),
     )
 

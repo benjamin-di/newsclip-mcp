@@ -424,10 +424,11 @@ def test_a_ready_host_spends_one_attempt_and_then_stops(
     assert first.action is KeeperAction.RENEWED
     assert first.credential_attempt is True
     assert renewed_attempts == [True]
-    # The day's attempt is spent: that is a wait, not a person's problem.
+    # The day's attempt is spent and the session is dead: the provider cannot
+    # serve until the budget rolls, so the alert must not clear as if it had.
     assert second.action is KeeperAction.COOLDOWN
     assert second.reason_code == "credential_budget_spent"
-    assert second.needs_attention is False
+    assert second.needs_attention is True
     assert second.credential_attempt is False
     assert budget.attempts_today("ft") == 1
     assert sessions.logins == [False, True, False]

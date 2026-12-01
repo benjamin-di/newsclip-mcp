@@ -106,13 +106,19 @@ class ApProvider(ConfiguredProvider):
         seen: set[str] = set()
         # Report the trailing edge of this moving sitemap window. A small
         # result count cannot establish absence outside the fetched window.
-        # Only owned articles contribute to the reported coverage.
+        # Only owned English articles contribute to the reported coverage.
         coverage_start: datetime | None = None
-        for raw_url, headline, published in self._sitemap_entries(http):
+        saw_owned_article = False
+        saw_english_article = False
+        for raw_url, headline, published, language in self._sitemap_entries(http):
             normalized = self.normalize_url(raw_url)
             if normalized is None or normalized in seen:
                 continue
             seen.add(normalized)
+            saw_owned_article = True
+            if not _is_english_language(language):
+                continue
+            saw_english_article = True
             if coverage_start is None or published < coverage_start:
                 coverage_start = published
             score = len(
@@ -131,6 +137,11 @@ class ApProvider(ConfiguredProvider):
                     ),
                 )
             )
+        if saw_owned_article and not saw_english_article:
+            raise ProviderContractError(
+                "provider sitemap language vocabulary changed: "
+                "no English articles found"
+            )
         candidates.sort(
             key=lambda item: (
                 -item[0],
@@ -143,7 +154,7 @@ class ApProvider(ConfiguredProvider):
     def _sitemap_entries(
         self,
         http: HttpClient,
-    ) -> list[tuple[str, str, datetime]]:
+    ) -> list[tuple[str, str, datetime, str]]:
         endpoint = str(self._search.endpoint)
         fetch = http.get(endpoint, session=None, timeout=_SEARCH_TIMEOUT_SECONDS)
         _validate_sitemap_response(fetch, endpoint)
@@ -165,7 +176,7 @@ class ApProvider(ConfiguredProvider):
         nodes = document.xpath("./sitemap:url", namespaces=_SITEMAP_NAMESPACES)
         if not isinstance(nodes, list) or len(nodes) > _MAX_ENTRIES:
             raise ProviderContractError("provider sitemap result count changed")
-        entries: list[tuple[str, str, datetime]] = []
+        entries: list[tuple[str, str, datetime, str]] = []
         for node in nodes:
             if not isinstance(node, etree._Element):
                 raise ProviderContractError("provider sitemap entry schema changed")
@@ -179,14 +190,24 @@ class ApProvider(ConfiguredProvider):
                 "./news:news/news:publication_date/text()",
                 namespaces=_SITEMAP_NAMESPACES,
             )
-            if len(locations) != 1 or len(titles) != 1 or len(published_values) != 1:
+            languages = node.xpath(
+                "./news:news/news:publication/news:language/text()",
+                namespaces=_SITEMAP_NAMESPACES,
+            )
+            if (
+                len(locations) != 1
+                or len(titles) != 1
+                or len(published_values) != 1
+                or len(languages) != 1
+            ):
                 raise ProviderContractError("provider sitemap entry schema changed")
             location = str(locations[0]).strip()
             headline = " ".join(str(titles[0]).split())
             published = parse_aware_datetime(published_values[0])
-            if not location or not headline or published is None:
+            language = str(languages[0]).strip()
+            if not location or not headline or published is None or not language:
                 raise ProviderContractError("provider sitemap entry schema changed")
-            entries.append((location, headline, published))
+            entries.append((location, headline, published, language))
         return entries
 
 
@@ -196,6 +217,11 @@ def normalize_article_url(raw: str) -> str | None:
 
 def article_id(url: str) -> str | None:
     return provider_article_id(load_provider_spec("ap"), url)
+
+
+def _is_english_language(value: str) -> bool:
+    normalized = value.casefold()
+    return normalized in {"en", "eng"} or normalized.startswith("en-")
 
 
 def _tokens(value: str) -> set[str]:
