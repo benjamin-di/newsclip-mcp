@@ -78,6 +78,7 @@ def test_transient_read_retries_once_without_canary_or_credentials(tmp_path, cat
     "error",
     [
         ProviderTransportError("ordinary transport"),
+        ProviderTransportError("credential_budget_spent"),
         ProviderTransportError(
             "not retryable", category=TransportFailure.TIMEOUT, retryable=False
         ),
@@ -394,3 +395,59 @@ def test_legacy_unknown_episode_history_never_grants_automatic_action(tmp_path):
     keeper.keep("ft", allow_credential_mint=False)
     assert sessions.article_checks == [str(original.url)]
     assert keeper.inspect_recovery("ft").automatic_recovery_action == "review"
+
+
+@pytest.mark.parametrize("failed_read", [True, False])
+def test_spent_credentials_retry_only_the_article_after_new_verified_check(
+    tmp_path, failed_read
+):
+    from newsclip.keeper_outcomes import KeeperOutcomeStore
+    from newsclip.session_keeper import KeeperAction
+
+    sessions = RecoverySessions(
+        status=SessionStatus.REQUIRED, needs_credentials=True, last_verified_at=None
+    )
+    keeper, _, store, original, budget, clock = _workflow(tmp_path, sessions)
+    store.require_session(original)
+    assert budget.reserve("ft", limit=1)
+    failed = keeper.keep("ft", allow_credential_mint=True, recovery_only=True)
+    assert failed.recovery.reason == "credential_budget_spent"
+    sessions.status = SessionStatus.VERIFIED
+    clock.now += timedelta(hours=6)
+    sessions.last_verified_at = clock.now
+    outcomes = KeeperOutcomeStore(tmp_path / "outcomes", utc_now=lambda: clock.now)
+    outcomes.verified("ft")
+    keeper._outcomes = outcomes
+    for at, ok in [
+        (original.health.requested_at, True),
+        (clock.now, False),
+        (clock.now + timedelta(minutes=1), True),
+    ]:
+        _proof(keeper, at, ok=ok)
+        assert keeper.keep("ft", allow_credential_mint=True).needs_attention
+        assert not sessions.article_checks
+    _proof(keeper, clock.now)
+    keeper.keep("ft", allow_credential_mint=True, recovery_only=True)
+    assert not sessions.article_checks
+    sessions.status = SessionStatus.OPERATOR_ACTION
+    assert keeper.inspect_recovery("ft").automatic_recovery_action == "blocked"
+    sessions.status = SessionStatus.VERIFIED
+    keeper._guard.hold = object()
+    assert keeper.inspect_recovery("ft").automatic_recovery_action == "blocked"
+    _proof(keeper, clock.now)
+    if failed_read:
+        sessions.article_failure = ContentNotFullError("paywall_teaser")
+    result = keeper.keep("ft", allow_credential_mint=True)
+    if failed_read:
+        assert result.action is KeeperAction.CHECK_FAILED
+        assert result.automatic_recovery_action == "review"
+        assert outcomes.load("ft").consecutive_renewal_failures == 0
+    else:
+        assert result.recovery.article_verified
+        assert result.recovery.status is RecoveryStatus.SUCCEEDED
+    clock.now += timedelta(hours=1)
+    _proof(keeper, clock.now)
+    keeper.keep("ft", allow_credential_mint=True)
+    assert sessions.article_checks == [str(original.url)]
+    assert sessions.logins == [False]
+    assert budget.attempts_today("ft") == 1

@@ -3,6 +3,17 @@
 All notable changes are recorded here. This project follows Semantic Versioning.
 Earlier releases are recorded in their release tags.
 
+## [2.6.6] - 2026-12-12
+
+### Fixed
+
+- Scheduled maintenance can retry a failed article once after the login budget was spent and a newer provider check verified full access. This retry never submits credentials. Failed checks and account holds still require attention.
+
+### Upgrade
+
+- Action required: none.
+- Rollback: compatible with 2.6.5.
+
 ## [2.6.5] - 2026-12-01
 
 ### Fixed

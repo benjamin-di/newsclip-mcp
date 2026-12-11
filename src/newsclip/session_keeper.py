@@ -128,6 +128,7 @@ def _failure_reason(error: BaseException) -> str:
         code = _reason_code(error)
         if code is not None and code not in {
             *RETRYABLE_READ_FAILURES,
+            _CREDENTIAL_BUDGET_SPENT,
             "content_not_full",
         }:
             return code
@@ -911,7 +912,11 @@ class SessionKeeper:
             and not running_read
             and (
                 not store.automatic_retry_available(record)
-                or not (transient or record.health.reason == "content_not_full")
+                or not (
+                    transient
+                    or record.health.reason
+                    in {"content_not_full", _CREDENTIAL_BUDGET_SPENT}
+                )
             )
         ):
             return (
@@ -937,6 +942,10 @@ class SessionKeeper:
             if observation is not None and observation.check.ok
             else None,
         ):
+            # A spent login budget can mean the session is still dead.
+            # Keep reporting the failure until a newer FULL check succeeds.
+            if record.health.reason == _CREDENTIAL_BUDGET_SPENT:
+                return {"automatic_recovery_action": "review"}
             # Missing monitor activity has a bounded expectation. A newer
             # failed observation is an unmet dependency, not a stuck worker.
             floor = record.last_failed_at or record.health.requested_at
@@ -1244,10 +1253,11 @@ class SessionKeeper:
         session_verified = False
         result: KeeperResult | None = None
         reading_article = False
+        read_only = record.reconciliation_started
         try:
             self._sessions.validate_recovery_url(provider, str(record.url))
             current = self._sessions.recovery_generation(provider)
-            read_only = record.reconciliation_started or (
+            read_only = read_only or (
                 current is not None and current != record.generation_id
             )
             hold = self._guard.peek(provider)
@@ -1336,7 +1346,7 @@ class SessionKeeper:
             failure = self._result(
                 provider=provider,
                 action=KeeperAction.CHECK_FAILED
-                if session_verified or not record.session_required
+                if session_verified or read_only or not record.session_required
                 else KeeperAction.RENEWAL_FAILED,
                 credential_attempt=result.credential_attempt
                 if result is not None
