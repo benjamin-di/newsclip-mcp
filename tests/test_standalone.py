@@ -630,3 +630,15 @@ def test_default_get_remains_transient_when_auto_archive_disabled(accounts, tmp_
         ).json()
         assert search["ok"]
         assert search["result"] == []
+
+
+def test_viewer_entry_retains_mount_and_stops_for_unknown_user(accounts, tmp_path):
+    app, _, _ = make_app(accounts, tmp_path)
+    path = "/users/alice/connect/" + "a" * 32
+    with TestClient(app, base_url="http://127.0.0.1", follow_redirects=False) as client:
+        entry = client.get(path + "?ignored=private")
+        assert (
+            entry.headers["location"] == "/connections/login?automatic=1&next=" + path
+        )
+        browser_login(app, client, "unregistered")
+        assert client.get(path).status_code == 404

@@ -7,6 +7,7 @@ import html
 import json
 import logging
 import os
+import re
 import secrets
 import stat
 import threading
@@ -229,14 +230,19 @@ class ConnectionsConfig:
 class Connections:
     def __init__(self, config, users_path, *, transport=None, clock=time.time):
         self.config, self.users_path, self.clock = config, users_path, clock
+        prefix = urlsplit(config.oidc.public_url).path.rstrip("/")
+        viewer = re.compile(
+            re.escape(prefix)
+            + r"/users/[a-z][a-z0-9_-]{0,47}/connect/[A-Za-z0-9_-]{32,64}"
+        )
         self.auth = BrowserAuth(
             config.oidc,
             transport=transport,
             clock=clock,
             home="/",
+            return_path=lambda path: bool(viewer.fullmatch(path)),
             **renderer_options(BrowserAuth),
         )
-        prefix = urlsplit(config.oidc.public_url).path.rstrip("/")
         self.home = prefix + "/"
         self.connections_base = prefix + "/connections/"
         self.relays, self.adapters, self.controls, self.links = {}, {}, {}, {}
@@ -1077,7 +1083,7 @@ class Connections:
     async def index(self, request):
         identity = self.auth.identity(request)
         if not identity:
-            return RedirectResponse(self.connections_base + "login", status_code=303)
+            return self.auth.entry(request)
         user = self.user(request)
         if user is None:
             logout_action = html.escape(self.connections_base + "logout", quote=True)

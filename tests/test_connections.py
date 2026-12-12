@@ -84,7 +84,7 @@ def test_verified_browser_owner_is_independent_of_mcp_credentials(accounts, tmp_
         assert handoff.endswith("/#fixture")
         signed_out = client.get(handoff, follow_redirects=False)
         assert signed_out.status_code == 303
-        assert signed_out.headers["location"] == "/connections/login"
+        assert signed_out.headers["location"] == "/connections/login?automatic=1"
         assert (
             client.post(
                 "/connections/start",
@@ -1238,7 +1238,7 @@ def test_canonical_root_home_and_legacy_connections_redirects(accounts, tmp_path
         # Signed-out GET / redirects to /connections/login.
         signed_out = client.get("/", follow_redirects=False)
         assert signed_out.status_code == 303
-        assert signed_out.headers["location"] == "/connections/login"
+        assert signed_out.headers["location"] == "/connections/login?automatic=1"
 
         # Legacy /connections and /connections/ return 308 -> / with no-store.
         for legacy_path in ("/connections", "/connections/"):

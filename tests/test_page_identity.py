@@ -86,7 +86,7 @@ def test_home_uses_installed_identity_despite_runtime_overrides(
         ("unmapped", 403, "Request refused"),
         ("callback", 403, "We could not confirm your sign-in"),
         ("unavailable", 503, "Sign-in is unavailable"),
-        ("logout", 200, "You are signed out of Connections"),
+        ("logout", 200, "You are signed out of this app"),
     ],
 )
 def test_auth_pages_keep_outcomes_and_connection_state(
@@ -228,6 +228,7 @@ def test_direct_viewer_stamps_shell_and_preserves_native_files(
         assert_identity(response.text, build_app)
         assert client.get(path + "/state", params={"t": window.view_token}).json() == {
             "state": "waiting",
+            "reopened": False,
             "host": "publisher.example.com",
         }
         vendor = client.get("/novnc/vnc.html")

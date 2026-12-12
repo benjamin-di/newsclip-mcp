@@ -116,7 +116,7 @@ def test_signed_out_login_returns_home_without_replaying_action(
 
         signed_out_get = client.get("/", follow_redirects=False)
         assert signed_out_get.status_code == 303
-        assert signed_out_get.headers["location"] == "/connections/login"
+        assert signed_out_get.headers["location"] == "/connections/login?automatic=1"
         assert "reauth" not in signed_out_get.headers["location"]
 
         denied = client.post(

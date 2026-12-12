@@ -211,8 +211,8 @@ class UserAuth:
         except (OSError, ValueError):
             current = None
         if current is not None and relative.startswith("/connect/"):
-            from starlette.requests import HTTPConnection
-            from starlette.responses import RedirectResponse, Response
+            from starlette.requests import HTTPConnection, Request
+            from starlette.responses import Response
 
             owner = (
                 self.connections.user(HTTPConnection(scope))
@@ -227,9 +227,12 @@ class UserAuth:
                     and scope.get("method") == "GET"
                     and re.fullmatch(r"/connect/[A-Za-z0-9_-]{32,64}", relative)
                     and self.connections
+                    and self.connections.auth.identity(HTTPConnection(scope)) is None
                 ):
-                    await RedirectResponse(
-                        self.connections.connections_base + "login", status_code=303
+                    auth = self.connections.auth
+                    await auth.entry(
+                        Request(scope),
+                        next=f"{auth.prefix}/users/{self.user.id}{relative}",
                     )(scope, receive, send)
                 else:
                     await Response(status_code=404)(scope, receive, send)
