@@ -3,6 +3,18 @@
 All notable changes are recorded here. This project follows Semantic Versioning.
 Earlier releases are recorded in their release tags.
 
+## [2.6.8] - 2026-12-22
+
+### Fixed
+
+- Move to signin-window 1.0: a sign-in is no longer lost when a reply is lost, or blocked when the server restarts during it.
+- The login service cancels a sign-in window that nobody has followed for two minutes, so a crash no longer blocks the next sign-in until the time limit.
+
+### Upgrade
+
+- Action required: None.
+- Rollback: compatible with the previous version.
+
 ## [2.6.7] - 2026-12-12
 
 ### Fixed

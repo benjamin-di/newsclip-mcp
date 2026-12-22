@@ -1204,7 +1204,7 @@ wheels = [
 
 [[package]]
 name = "newsclip"
-version = "2.6.7"
+version = "2.6.8"
 source = { editable = "." }
 dependencies = [
     { name = "click" },
@@ -1269,7 +1269,7 @@ requires-dist = [
     { name = "patchright", marker = "extra == 'local'", specifier = ">=1.52,<2" },
     { name = "pydantic", specifier = ">=2.11,<3" },
     { name = "rich", specifier = ">=14,<15" },
-    { name = "signin-window", extras = ["automation", "oidc"], marker = "extra == 'local'", specifier = ">=0.21.0,<0.22" },
+    { name = "signin-window", extras = ["automation", "oidc"], marker = "extra == 'local'", specifier = ">=1,<2" },
     { name = "starlette", marker = "extra == 'mcp'", specifier = ">=1.0.1,<2" },
     { name = "trafilatura", marker = "extra == 'local'", specifier = ">=2,<3" },
     { name = "typer", specifier = ">=0.16,<1" },
@@ -1983,16 +1983,17 @@ wheels = [
 
 [[package]]
 name = "signin-window"
-version = "0.21.0"
+version = "1.0.0"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "anyio" },
+    { name = "idna" },
     { name = "starlette" },
     { name = "websockets" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/45/4a/924f467fe7f87b9ec6f15b4c90dbba3f668bcc9eae72e65601c7eceebc91/signin_window-0.21.0.tar.gz", hash = "sha256:cd17adf90bb7f9d83ad18708eff0beb71ab33b229b141ba2c26bbc5f69990ec6", size = 422383, upload-time = "2026-12-12T10:18:16.305Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/aa/15/9533d7baf3b33f69f01de26e31175c2ede774e8ee124bb9a4ae9697536cf/signin_window-1.0.0.tar.gz", hash = "sha256:86a23817c390047fc1f1797e374fa854ae4b2ac9c7afc85b01901c80aae448f7", size = 433654, upload-time = "2026-12-22T08:30:27.676Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/33/11/0f9fc86dc21700c1ece80d5e4bf38bac2f8de05068584cc0188d1d07ca4a/signin_window-0.21.0-py3-none-any.whl", hash = "sha256:0e39fc658960e11f35e57a5bb9f0021cd4137f61eef11faf2694fc67b266dee1", size = 193864, upload-time = "2026-12-12T10:18:14.992Z" },
+    { url = "https://files.pythonhosted.org/packages/e5/c0/f2b3118bff7347c3d9b94190d6ffe3d2d6c2d599ec7e23b16df5c775c173/signin_window-1.0.0-py3-none-any.whl", hash = "sha256:1cc6cd7b03984d1c568743bd2cf69747c80b582cea890dcab8fe2d347f32aadc", size = 197624, upload-time = "2026-12-22T08:30:26.533Z" },
 ]
 
 [package.optional-dependencies]

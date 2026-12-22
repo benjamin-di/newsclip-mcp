@@ -427,7 +427,9 @@ def build_signin_app(*, runner: Callable | None = None, users_path: Path | None 
             "key": f"{user}:{provider}:{account_key}",
         }
 
-    windows = Windows(runner or human_signin, slots=4, minutes=10)
+    # The relay in the server follows every window; one nobody follows (a crash,
+    # a lost reply) frees its slot.
+    windows = Windows(runner or human_signin, slots=4, minutes=10, abandon_after=120)
     app = build_app(
         windows,
         token=read_login_token(),
