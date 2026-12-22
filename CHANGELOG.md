@@ -3,6 +3,17 @@
 All notable changes are recorded here. This project follows Semantic Versioning.
 Earlier releases are recorded in their release tags.
 
+## [2.6.9] - 2026-12-23
+
+### Fixed
+
+- Trying a sign-in again while another one is open no longer uses up the link: it keeps working once the other sign-in has ended.
+
+### Upgrade
+
+- Action required: None.
+- Rollback: compatible with the previous version.
+
 ## [2.6.8] - 2026-12-22
 
 ### Fixed
