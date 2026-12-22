@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "newsclip"
-version = "2.6.9"
+version = "2.6.10"
 description = "News search, verified subscription reading and private archiving"
 license = "MIT"
 license-files = ["LICENSE", "NOTICE"]
@@ -30,7 +30,7 @@ local = [
   # Security minima are part of the local wheel contract, not only the uv lock.
   "authlib>=1.9.1",
   "joserfc>=1.7.6",
-  "dnspython>=2.9.0",
+  "dnspython>=2.9.2",
 ]
 # Compatibility alias; use local for the complete acquisition runtime.
 login = []
@@ -42,7 +42,7 @@ mcp = [
     "fastmcp-slim>=4.1.2,<5",
     "authlib>=1.9.1",
     "joserfc>=1.7.6",
-    "dnspython>=2.9.0",
+    "dnspython>=2.9.2",
     "starlette>=1.0.1,<2",
     "uvicorn>=0.34,<1",
 ]
@@ -109,6 +109,6 @@ select = ["E", "F", "I", "UP", "B", "SIM"]
 constraint-dependencies = [
   "authlib>=1.9.1",
   "joserfc>=1.7.6",
-  "dnspython>=2.9.0",
+  "dnspython>=2.9.2",
   "fastmcp-slim>=4.1.2",
 ]

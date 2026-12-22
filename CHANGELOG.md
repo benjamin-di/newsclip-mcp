@@ -3,6 +3,17 @@
 All notable changes are recorded here. This project follows Semantic Versioning.
 Earlier releases are recorded in their release tags.
 
+## [2.6.10] - 2026-12-23
+
+### Security
+
+- Update `dnspython` (2.9.2 or later is now required), `lxml-html-clean` and `opentelemetry-api` to versions with published security fixes.
+
+### Upgrade
+
+- Action required: None.
+- Rollback: compatible with the previous version.
+
 ## [2.6.9] - 2026-12-23
 
 ### Fixed

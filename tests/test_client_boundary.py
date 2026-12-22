@@ -226,7 +226,7 @@ def test_missing_remote_configuration_explains_local_extra(monkeypatch):
         for package, vulnerable, patched in (
             ("authlib", "1.8.0", "1.9.1"),
             ("joserfc", "1.7.5", "1.7.6"),
-            ("dnspython", "2.8.0", "2.9.0"),
+            ("dnspython", "2.9.0", "2.9.2"),
         )
     ]
     + [
