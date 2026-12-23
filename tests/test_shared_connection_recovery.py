@@ -205,7 +205,7 @@ def test_corrupt_captured_defense_preserves_other_sources(runtime, shared_choice
     path = owner._defense._path("fixture")
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text("damaged synthetic state")
-    owner._search_refused_until["fixture"] = NOW + timedelta(hours=1)
+    owner._search_refusals.record("fixture", NOW, NOW + timedelta(hours=1))
 
     response = service.search_pager("synthetic").next_batch(5)
 
@@ -222,7 +222,7 @@ def test_corrupt_captured_defense_preserves_other_sources(runtime, shared_choice
 
 
 @pytest.mark.parametrize("first_actor", ["alice", "bob", "carol"])
-@pytest.mark.parametrize("recovery", ["clear", "expire"])
+@pytest.mark.parametrize("recovery", ["clear", "expire", "search_only"])
 def test_search_refusal_cooldown_belongs_to_owner_across_recipients(
     readers, accounts, tmp_path, first_actor, recovery
 ):
@@ -281,20 +281,22 @@ def test_search_refusal_cooldown_belongs_to_owner_across_recipients(
                 access.choose(
                     actor, "fixture", "alice", row["revision"], dict(offers)["alice"]
                 )
-        owner._defense.arm("fixture", origin="retrieval")
+        if recovery != "search_only":
+            owner._defense.arm("fixture", origin="retrieval")
         order = [first_actor, *(actor for actor in services if actor != first_actor)]
-        for actor in order * 2:
+        for attempt, actor in enumerate(order * 2, start=1):
             with pytest.raises(ProviderTransportError):
                 services[actor].search_pager("synthetic").next_batch(1)
-            assert len(calls) == 1
-        assert local._search_refused_until == other._search_refused_until == {}
+            assert len(calls) == (min(attempt, 2) if recovery == "search_only" else 1)
+        assert local._search_refusals.get("fixture") is None
+        assert other._search_refusals.get("fixture") is None
         if recovery == "clear":
             owner._defense.clear("fixture")
         else:
             now[0] += timedelta(seconds=BASE_COOLDOWN_SECONDS + 1)
         http.challenge = False
         assert services[order[-1]].search_pager("synthetic").next_batch(1).results
-        assert len(calls) == 2
+        assert len(calls) == (3 if recovery == "search_only" else 2)
     finally:
         for route in routes:
             route.close()

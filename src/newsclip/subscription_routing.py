@@ -43,7 +43,7 @@ class SubscriptionRouting:
                 )
                 # Search refusal is connection health, shared across recipients
                 # just like the owner's network budget and native defense root.
-                reader._search_refused_until = owner._search_refused_until
+                reader._search_refusals = owner._search_refusals
                 self._readers[admission.owner] = reader
         return reader, admission
 

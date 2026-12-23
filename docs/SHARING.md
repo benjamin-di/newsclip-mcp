@@ -32,9 +32,12 @@ while keeping exports, sessions, profiles and diagnostics per-user. Previously
 saved articles survive revocation and disconnect. Provider profiles, session
 updates, request limits, maintenance holds and disconnect barriers belong to
 the connection owner.
-If a publisher refuses search during containment, the owner and all recipients
-share that pause; changing readers does not retry the refused connection. Search
-can resume when containment clears or its cooldown expires.
+If a publisher refuses search during containment, or refuses two searches in a
+row outside it, the owner and all recipients share the resulting pause; changing
+readers does not retry the refused connection. Search can resume when containment
+clears or the pause expires. Outside containment the pause starts at 20 minutes
+and doubles with each further refusal, up to 6 hours, until a search succeeds.
+Other publishers keep answering, and article retrieval is not paused.
 
 Each invocation captures its selected subscription before protected cache or
 provider access. Work already admitted may finish on that captured connection,

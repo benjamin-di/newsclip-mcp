@@ -74,9 +74,12 @@ def test_search_fallback_preserves_response_evidence(
         return http.get(str(primary.requested_url), session=session)
 
     provider = SimpleNamespace(key="wsj", search=search, search_page=search)
-    service = NewsclipService.__new__(NewsclipService)
-    service._incidents = store
-    service._defense = None
+    service = NewsclipService(
+        ProviderRegistry((provider,)),
+        SimpleNamespace(),
+        TrafilaturaExtractor(),
+        incidents=store,
+    )
     client = ChallengeAwareHttpClient(
         "wsj",
         SimpleNamespace(get=lambda *args, **kwargs: primary),
@@ -208,9 +211,12 @@ def test_recovered_search_challenge_consumes_no_incident_budget(tmp_path, monkey
         return []
 
     provider = SimpleNamespace(key="wsj", search=search)
-    service = NewsclipService.__new__(NewsclipService)
-    service._incidents = store
-    service._defense = None
+    service = NewsclipService(
+        ProviderRegistry((provider,)),
+        SimpleNamespace(),
+        TrafilaturaExtractor(),
+        incidents=store,
+    )
     client = ChallengeAwareHttpClient(
         "wsj",
         SimpleNamespace(get=lambda *args, **kwargs: primary),

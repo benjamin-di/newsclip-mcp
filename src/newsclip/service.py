@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import threading
 import time
 from collections import deque
 from collections.abc import Callable, Iterator, Sequence
@@ -10,7 +11,7 @@ from concurrent.futures import Future, ThreadPoolExecutor, wait
 from contextlib import AbstractContextManager, contextmanager, nullcontext
 from contextvars import copy_context
 from dataclasses import dataclass, field, replace
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal, NoReturn, cast
@@ -49,7 +50,12 @@ from .contracts import (
     SessionManager,
     SessionSource,
 )
-from .defense import DefenseGateDecision, DefenseState
+from .defense import (
+    BASE_COOLDOWN_SECONDS,
+    MAX_COOLDOWN_SECONDS,
+    DefenseGateDecision,
+    DefenseState,
+)
 from .drift import DriftReport, detect_archive_drift
 from .errors import (
     NOT_ENTITLED_REASON,
@@ -174,6 +180,43 @@ class _ObservedHttpClient:
 
 
 @dataclass(frozen=True)
+class _SearchRefusal:
+    paused_until: datetime | None
+    in_cooldown: bool
+    next_delay: int
+
+
+class _SearchRefusals:
+    """Process-local search pauses shared by readers of the same connection."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._runs: dict[str, _SearchRefusal] = {}
+
+    def get(self, key: str) -> _SearchRefusal | None:
+        with self._lock:
+            return self._runs.get(key)
+
+    def clear(self, key: str, expected: _SearchRefusal | None = None) -> None:
+        with self._lock:
+            if expected is None or self._runs.get(key) is expected:
+                self._runs.pop(key, None)
+
+    def record(self, key: str, now: datetime, contained: datetime | None) -> None:
+        with self._lock:
+            prior = self._runs.get(key)
+            if prior and prior.paused_until and prior.paused_until > now:
+                return  # another in-flight search already started the pause
+            until = contained
+            delay = BASE_COOLDOWN_SECONDS
+            if prior:
+                if until is None:
+                    until = now + timedelta(seconds=prior.next_delay)
+                delay = min(2 * prior.next_delay, MAX_COOLDOWN_SECONDS)
+            self._runs[key] = _SearchRefusal(until, contained is not None, delay)
+
+
+@dataclass(frozen=True)
 class _SessionProbe:
     disposition: SessionDisposition | None
     recovery_eligible: bool = False
@@ -292,9 +335,7 @@ class NewsclipService:
         self._keeper_outcomes = keeper_outcomes
         self._recovery_store = recovery_store
         self._defense = defense
-        # Provider -> end of the cooldown during which its search was refused
-        # (see _search_paused). In-process: a restart costs one more refusal.
-        self._search_refused_until: dict[str, datetime] = {}
+        self._search_refusals = _SearchRefusals()
         # Fired after every positive live session verification (mint, cookie
         # promotion, checkpoint) so session-evidence holds can clear on the
         # evidence itself (ARCHITECTURE, "Session upkeep"). Injected as a callback to
@@ -415,31 +456,36 @@ class NewsclipService:
         return record.active_until if record.active_until > self._wall_clock() else None
 
     def _search_paused(self, provider: Provider) -> None:
-        """Refuse a search the provider already refused during this cooldown.
+        """Refuse a search the provider has already been refusing.
 
         Search normally keeps answering through a retrieval episode (invariant
         5), so it is not gated by the defense itself. But when the search leg
         is refused too (an IP-level restriction), every further search is more
         of the automated traffic the restriction cites, and nothing it learns
-        is new: one refusal per cooldown is enough. The guard canary searches
-        through ``provider_check``, not here, and the gate lapses with the
-        cooldown or when a FULL retrieval clears it.
+        is new. A challenged search can also hold the one browser until the
+        batch deadline, which starves every other source in that batch. The
+        guard canary searches through ``provider_check``, not here.
         """
 
-        if self._defense is None:
+        refusal = self._search_refusals.get(provider.key)
+        if self._defense is None or refusal is None or refusal.paused_until is None:
             return
-        until = self._search_refused_until.get(provider.key)
-        if until is None:
-            return
-        contained = self.defense_contained_until(provider.key)
-        if contained is None or until <= self._wall_clock():
-            self._search_refused_until.pop(provider.key, None)
+        until = refusal.paused_until
+        contained = (
+            self.defense_contained_until(provider.key) if refusal.in_cooldown else None
+        )
+        now = self._wall_clock()
+        if until <= now:
+            return  # retain the next delay until a search succeeds
+        if refusal.in_cooldown and contained is None:
+            # A FULL retrieval ended the episode this pause belonged to.
+            self._search_refusals.clear(provider.key, refusal)
             return
         raise ProviderDefenseError(
-            f"{provider.key} search was refused during the active defense cooldown;"
+            f"{provider.key} search was refused and is paused;"
             f" not retried before {until:%Y-%m-%dT%H:%MZ}",
             provider=provider.key,
-            retry_after_seconds=(until - self._wall_clock()).total_seconds(),
+            retry_after_seconds=(until - now).total_seconds(),
         )
 
     def _note_search_refusal(
@@ -448,13 +494,24 @@ class NewsclipService:
         fetch: RawFetch | None,
         error: ProviderTransportError,
     ) -> None:
+        """Pause a provider's search once it is clear that it refuses searches.
+
+        During a defense cooldown one refusal is enough, and the pause lasts as
+        long as the cooldown. Without one, a single refusal may be a passing
+        edge decision, so only the second in a row pauses; the pause then
+        doubles on every further refusal. A local failure, such as a busy
+        browser, carries no provider response and is not a refusal.
+        """
+
         refused = isinstance(error, ProviderDefenseError) or (
             _search_leg_failure(provider, fetch)
             is ProviderCheckFailure.PROVIDER_DEFENSE
         )
-        contained = self.defense_contained_until(provider.key) if refused else None
-        if contained is not None:
-            self._search_refused_until[provider.key] = contained
+        if self._defense is None or not refused:
+            return
+        self._search_refusals.record(
+            provider.key, self._wall_clock(), self.defense_contained_until(provider.key)
+        )
 
     def _defense_cleared(self, provider_key: str) -> None:
         """A full-access retrieval success ends containment."""
@@ -1385,6 +1442,7 @@ class NewsclipService:
             self._record_search_incident(provider, observed_http.last_fetch, error)
             self._note_search_refusal(provider, observed_http.last_fetch, error)
             raise
+        self._search_refusals.clear(provider.key)
         return results, session
 
     def _search_provider_page(
@@ -1426,6 +1484,7 @@ class NewsclipService:
             self._record_search_incident(provider, observed_http.last_fetch, error)
             self._note_search_refusal(provider, observed_http.last_fetch, error)
             raise
+        self._search_refusals.clear(provider.key)
         return page
 
     def _revalidate_search_session(

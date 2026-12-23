@@ -9,7 +9,11 @@ from pathlib import Path
 import pytest
 
 from newsclip.defense import BASE_COOLDOWN_SECONDS, DefenseState
-from newsclip.errors import ContentNotFullError, ProviderDefenseError
+from newsclip.errors import (
+    ContentNotFullError,
+    ProviderDefenseError,
+    ProviderTransportError,
+)
 from newsclip.incidents import IncidentStore
 from newsclip.models import (
     AccessState,
@@ -575,6 +579,9 @@ def test_guarded_defense_recovers_through_existing_controller(tmp_path):
 class _SearchOverHttp(FakeProvider):
     """Search through the transport, so a refused search page is observable."""
 
+    def search(self, http, session, query, filters):
+        return list(self.search_page(http, session, query, filters).results)
+
     def search_page(
         self,
         http,
@@ -654,12 +661,101 @@ def test_a_cleared_defense_resumes_search_at_once(tmp_path: Path) -> None:
     assert len(http.calls) == 2
 
 
-def test_a_refused_search_without_a_cooldown_pauses_nothing(tmp_path: Path) -> None:
+def test_one_refused_search_without_a_cooldown_pauses_nothing(tmp_path: Path) -> None:
     clock = _Clock()
     service, http, _defense = _search_service(tmp_path, clock)
     _fixture_report(service)
+    http.challenge = False
+    assert _fixture_report(service).state is SourceSearchState.OK
+    http.challenge = True  # an answered search ended that run
     _fixture_report(service)
+    http.challenge = False
+    assert _fixture_report(service).state is SourceSearchState.OK
+    assert len(http.calls) == 4
+
+
+def test_repeated_search_refusals_pause_and_back_off_without_a_cooldown(
+    tmp_path: Path,
+) -> None:
+    clock = _Clock()
+    service, http, defense = _search_service(tmp_path, clock)
+    _fixture_report(service)
+    refused = _fixture_report(service)
     assert len(http.calls) == 2
+
+    # Each expiry allows one search; every refusal doubles the pause to a cap.
+    calls = 2
+    for seconds in (1200, 2400, 4800, 9600, 19200, 21600, 21600):
+        clock.advance(seconds - 1)
+        paused = _fixture_report(service)
+        assert paused.state is refused.state and paused.reason is refused.reason
+        assert len(http.calls) == calls
+        clock.advance(1)
+        _fixture_report(service)
+        calls += 1
+        assert len(http.calls) == calls
+
+    # Refused searches never block article retrieval.
+    assert defense.status("fixture") is None
+    clock.advance(21600)
+    http.challenge = False
+    assert _fixture_report(service).state is SourceSearchState.OK
+    http.challenge = True  # the run starts over after an answered search
+    for _ in range(3):
+        _fixture_report(service)
+    assert len(http.calls) == calls + 3
+
+
+def test_a_search_refused_in_a_cooldown_pauses_again_at_its_first_refusal_after(
+    tmp_path: Path,
+) -> None:
+    clock = _Clock()
+    service, http, defense = _search_service(tmp_path, clock)
+    defense.arm("fixture", origin="guard")
+    _fixture_report(service)
+    clock.advance(BASE_COOLDOWN_SECONDS + 1)
+    for _ in range(3):
+        _fixture_report(service)
+    assert len(http.calls) == 2
+
+
+def test_direct_and_federated_search_share_a_pause_and_recovery(tmp_path: Path) -> None:
+    clock = _Clock()
+    service, http, _defense = _search_service(tmp_path, clock)
+    with pytest.raises(ProviderDefenseError):
+        service.search("fixture", "first")
+    _fixture_report(service)
+    with pytest.raises(ProviderDefenseError) as paused:
+        service.search("fixture", "third")
+    assert paused.value.retry_after_seconds == BASE_COOLDOWN_SECONDS
+    assert len(http.calls) == 2
+    response = service.search_many("fourth")
+    assert [r.provider for r in response.results] == ["healthy"]
+    assert len(http.calls) == 2
+
+    clock.advance(BASE_COOLDOWN_SECONDS)
+    http.challenge = False
+    assert service.search("fixture", "recovered")
+    http.challenge = True
+    _fixture_report(service)
+    _fixture_report(service)
+    assert len(http.calls) == 5
+
+
+def test_a_busy_browser_is_not_a_search_refusal(tmp_path: Path) -> None:
+    """Another source holding the browser must not pause this one."""
+
+    clock = _Clock()
+    service, http, _defense = _search_service(tmp_path, clock)
+
+    def busy(url, **_kwargs):
+        http.calls.append(url)
+        raise ProviderTransportError("browser retrieval plane is busy", retryable=False)
+
+    http.get = busy
+    for _ in range(4):
+        assert _fixture_report(service).state is not SourceSearchState.OK
+    assert len(http.calls) == 4
 
 
 def test_corroborated_assessed_challenge_attaches_incident_id_on_get_and_save(

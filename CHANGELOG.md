@@ -3,6 +3,17 @@
 All notable changes are recorded here. This project follows Semantic Versioning.
 Earlier releases are recorded in their release tags.
 
+## [2.6.11] - 2026-12-24
+
+### Fixed
+
+- Pause searches after repeated refusals from a publisher so other sources have time to return results. The pause starts at 20 minutes and doubles up to six hours while refusals continue. A successful search resets the delay.
+
+### Upgrade
+
+- Action required: None.
+- Rollback: compatible with the previous version.
+
 ## [2.6.10] - 2026-12-23
 
 ### Security
