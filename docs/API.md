@@ -69,8 +69,8 @@ See the [permission boundaries and revocation rules](AUTHENTICATION.md#permissio
 
 ## MCP
 
-For local stdio, install `newsclip[local,mcp]` and run `newsclip mcp` through
-your client. This process uses your local account and has no sign-in tool.
+For local stdio, install `newsclip[mcp]` and run `newsclip mcp` through
+[your client](CLIENTS.md). This process uses your local account and has no sign-in tool.
 `search` returns one bounded batch of links and source status. Use `get` to
 read an article and `save` to keep it. Use `archive_search` and `archive_get`
 to find and reopen saved stories. `session_status` checks stored state only.

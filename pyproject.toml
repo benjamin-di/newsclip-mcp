@@ -4,8 +4,16 @@ build-backend = "hatchling.build"
 
 [project]
 name = "newsclip"
-version = "2.6.12"
-description = "News search, verified subscription reading and private archiving"
+version = "2.6.13"
+description = "Search news, read full articles with your subscriptions and keep a searchable archive via MCP, CLI or Python"
+keywords = [
+  "news",
+  "mcp",
+  "mcp-server",
+  "news-archive",
+  "financial-news",
+  "self-hosted",
+]
 license = "MIT"
 license-files = ["LICENSE", "NOTICE"]
 authors = [{name = "benjamin-di"}]
@@ -36,13 +44,11 @@ local = [
 login = []
 signin = ["uvicorn>=0.34,<1"]
 mcp = [
+    "newsclip[local]",
     "anyio>=4.8,<5",
     # FastMCP 4 (MCP SDK 2): the SDK's own mcp.server.fastmcp is gone in v2.
     "fastmcp>=4.1.2,<5",
     "fastmcp-slim>=4.1.2,<5",
-    "authlib>=1.9.1",
-    "joserfc>=1.7.6",
-    "dnspython>=2.9.2",
     "starlette>=1.0.1,<2",
     "uvicorn>=0.34,<1",
 ]

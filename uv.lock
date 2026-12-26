@@ -1213,7 +1213,7 @@ wheels = [
 
 [[package]]
 name = "newsclip"
-version = "2.6.12"
+version = "2.6.13"
 source = { editable = "." }
 dependencies = [
     { name = "click" },
@@ -1236,13 +1236,19 @@ local = [
     { name = "trafilatura" },
 ]
 mcp = [
+    { name = "account-connections" },
     { name = "anyio" },
     { name = "authlib" },
+    { name = "curl-cffi" },
     { name = "dnspython" },
     { name = "fastmcp" },
     { name = "fastmcp-slim" },
     { name = "joserfc" },
+    { name = "lxml" },
+    { name = "patchright" },
+    { name = "signin-window", extra = ["automation", "oidc"] },
     { name = "starlette" },
+    { name = "trafilatura" },
     { name = "uvicorn" },
 ]
 signin = [
@@ -1265,17 +1271,15 @@ requires-dist = [
     { name = "account-connections", marker = "extra == 'local'", specifier = "==0.1.1" },
     { name = "anyio", marker = "extra == 'mcp'", specifier = ">=4.8,<5" },
     { name = "authlib", marker = "extra == 'local'", specifier = ">=1.9.1" },
-    { name = "authlib", marker = "extra == 'mcp'", specifier = ">=1.9.1" },
     { name = "click", specifier = ">=8.4,<9" },
     { name = "curl-cffi", marker = "extra == 'local'", specifier = ">=0.16.3,<1" },
     { name = "dnspython", marker = "extra == 'local'", specifier = ">=2.9.2" },
-    { name = "dnspython", marker = "extra == 'mcp'", specifier = ">=2.9.2" },
     { name = "fastmcp", marker = "extra == 'mcp'", specifier = ">=4.1.2,<5" },
     { name = "fastmcp-slim", marker = "extra == 'mcp'", specifier = ">=4.1.2,<5" },
     { name = "httpx", specifier = ">=0.28,<1" },
     { name = "joserfc", marker = "extra == 'local'", specifier = ">=1.7.6" },
-    { name = "joserfc", marker = "extra == 'mcp'", specifier = ">=1.7.6" },
     { name = "lxml", marker = "extra == 'local'", specifier = ">=5,<7" },
+    { name = "newsclip", extras = ["local"], marker = "extra == 'mcp'" },
     { name = "patchright", marker = "extra == 'local'", specifier = ">=1.52,<2" },
     { name = "pydantic", specifier = ">=2.11,<3" },
     { name = "rich", specifier = ">=14,<15" },

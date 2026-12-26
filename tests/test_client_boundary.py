@@ -263,3 +263,21 @@ def test_published_base_requirements_remain_lightweight():
         if requirement.marker is None or requirement.marker.evaluate({"extra": ""})
     }
     assert base == {"click", "httpx", "pydantic", "rich", "typer"}
+
+
+def test_published_mcp_extra_includes_local_entrypoint_dependencies():
+    requirements = [
+        Requirement(value) for value in importlib.metadata.requires("newsclip") or ()
+    ]
+
+    def dependencies(extra):
+        return {
+            req.name
+            for req in requirements
+            if req.marker is None or req.marker.evaluate({"extra": extra})
+        }
+
+    local = dependencies("local")
+    mcp = dependencies("mcp")
+    assert {"curl-cffi", "lxml", "patchright", "signin-window", "trafilatura"} <= local
+    assert local | {"anyio", "fastmcp", "fastmcp-slim", "starlette", "uvicorn"} <= mcp

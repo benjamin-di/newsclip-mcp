@@ -179,6 +179,7 @@ jobs:
           uv run --locked --no-dev python scripts/check-build-distributions.py dist "$VERSION" "$SOURCE_REVISION" --fingerprint "$SOURCE_FINGERPRINT"
           uv run --no-project --with "$PWD/dist/newsclip-$VERSION-py3-none-any.whl" \
             python -I scripts/check-build-identity.py "$SOURCE_REVISION" "$VERSION" --fingerprint "$SOURCE_FINGERPRINT"
+          python3 scripts/check_registry.py wheel "$VERSION"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: distributions
@@ -239,7 +240,8 @@ jobs:
   pypi:
     needs: [released, github-release]
     if: >-
-      always() && vars.PYPI_PUBLISH == 'true' && github.ref_type == 'tag' &&
+      always() && !cancelled() && needs.released.result == 'success' &&
+      vars.PYPI_PUBLISH == 'true' && github.ref_type == 'tag' &&
       (needs.github-release.result == 'success' || needs.released.outputs.done == 'true')
     runs-on: ubuntu-24.04
     timeout-minutes: 10
@@ -273,8 +275,65 @@ jobs:
           uv run --locked --no-dev python scripts/check-build-distributions.py dist "$version" "$SOURCE_REVISION" --fingerprint "$fingerprint"
           uv run --no-project --with "$PWD/dist/newsclip-$version-py3-none-any.whl" \
             python -I scripts/check-build-identity.py "$SOURCE_REVISION" "$version" --fingerprint "$fingerprint"
+          python3 scripts/check_registry.py wheel "$version"
       - name: Publish with short-lived identity and attestations
         uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086
         with:
           attestations: true
           skip-existing: true
+
+  registry:
+    needs: pypi
+    if: >-
+      github.ref_type == 'tag' && !cancelled() && needs.pypi.result == 'success' &&
+      vars.PYPI_PUBLISH == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      MCP_PUBLISHER_VERSION: v1.8.42
+    steps:
+      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd
+        with:
+          persist-credentials: false
+      - uses: sigstore/cosign-installer@6f9f17788090df1f26f669e9d70d6ae9567deba6 # v4.1.2
+      - name: Check release metadata and PyPI artifact correspondence
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+          REPOSITORY: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          version="$(python3 -c 'import tomllib; print(tomllib.load(open("pyproject.toml", "rb"))["project"]["version"])')"
+          test "$TAG" = "v$version"
+          gh api "repos/$REPOSITORY/releases/tags/$TAG" > release.json
+          # PyPI can briefly serve a cached 404 or just one of the two uploads.
+          for attempt in 1 2 3 4 5 6; do
+            if curl -fsS --max-time 15 "https://pypi.org/pypi/newsclip/$version/json" -o pypi.json &&
+               jq -e '.urls | length >= 2' pypi.json >/dev/null; then
+              break
+            fi
+            if [ "$attempt" = 6 ]; then exit 1; fi
+            sleep "$((attempt * 5))"
+          done
+          python3 scripts/check_registry.py pypi "$version"
+      - name: Download and verify the registry publisher
+        shell: bash
+        run: |
+          set -euo pipefail
+          archive=mcp-publisher_linux_amd64.tar.gz
+          base_url="https://github.com/modelcontextprotocol/registry/releases/download/$MCP_PUBLISHER_VERSION"
+          curl --fail --location --silent --show-error -o "$archive" "$base_url/$archive"
+          curl --fail --location --silent --show-error -o "$archive.sigstore.json" "$base_url/$archive.sigstore.json"
+          cosign verify-blob --bundle "$archive.sigstore.json" \
+            --certificate-identity "https://github.com/modelcontextprotocol/registry/.github/workflows/release.yml@refs/tags/$MCP_PUBLISHER_VERSION" \
+            --certificate-oidc-issuer https://token.actions.githubusercontent.com "$archive"
+          tar xzf "$archive" mcp-publisher
+      - name: Publish the PyPI package to the MCP Registry
+        run: |
+          set -euo pipefail
+          ./mcp-publisher validate
+          ./mcp-publisher login github-oidc
+          ./mcp-publisher publish --skip-existing

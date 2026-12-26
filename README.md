@@ -1,27 +1,21 @@
 # Newsclip MCP
 
-**Search news across 10 publishers, read full articles with your existing
-subscriptions, and keep a searchable archive.** Use Newsclip from an AI
-assistant over the Model Context Protocol (MCP), the command line, or Python.
+<!-- mcp-name: io.github.benjamin-di/newsclip-mcp -->
 
-[Try a public search](#quick-start) · [Connect subscriptions](#connect-subscriptions) · [Publisher access](#publishers) · [PyPI](https://pypi.org/project/newsclip/)
+**Compare news coverage with your AI assistant and keep a private, searchable
+archive.** Ask what each source adds, follow the links to the original reporting,
+and reopen saved articles in a later conversation.
 
-> **You**  Find recent AP and CNBC coverage of the grid expansion. What changed
-> for households? Save the AP story.
->
-> **Assistant**  AP reports that construction starts in June. CNBC says the
-> proposed rate increase still needs approval. The start date is set, but the
-> impact on bills is still uncertain. I saved the AP story.
->
-> **You, later**  From my archive alone, when does construction start?
->
-> **Assistant**  June, according to the saved AP article *Grid expansion gets
-> a start date*.
+- **[Try public news locally](#quick-start)** with CNBC. No subscription, API key or Docker required.
+- **[Connect your subscriptions](#connect-subscriptions)** to read the Financial Times, Bloomberg or The Wall Street Journal. Publisher sign-in requires a self-hosted server.
 
-*Illustrative conversation with invented stories.* Newsclip supplies the articles
-and source URLs. Your assistant compares them. Newsclip checks that each article
-matches the requested story and contains the full text before returning or
-saving it. A paywall preview fails that check.
+[Set up your assistant](#use-your-assistant) · [Try a research question](#compare-two-articles) · [All 10 publishers](#publishers)
+
+![Fictional example. Bloomberg reports that bond yields fell before a rate cut, the FT says another cut is uncertain, and the WSJ finds mortgage rates unchanged. Later the saved WSJ story confirms the loan term was 30 years.](https://raw.githubusercontent.com/benjamin-di/newsclip-mcp/main/docs/research.svg)
+
+Newsclip checks that the full text matches the requested article and returns
+it with the source URL. A paywall preview fails that check. Your assistant
+does the comparison. You can also use the CLI or Python without an assistant.
 
 ## Quick start
 
@@ -37,34 +31,44 @@ for a publisher error. If the source is healthy, try a broader topic.
 
 ### Use your assistant
 
-For a client that reads `mcpServers` JSON, add this entry to its configuration.
-The client starts Newsclip over standard input and output (stdio).
+Choose your client to run the local Model Context Protocol (MCP) server.
 
-```json
-{
-  "mcpServers": {
-    "newsclip_local": {
-      "command": "uvx",
-      "args": ["--python", "3.13", "--from", "newsclip[local,mcp]", "newsclip", "mcp"]
-    }
-  }
-}
+[Claude Desktop](https://github.com/benjamin-di/newsclip-mcp/blob/main/docs/CLIENTS.md#claude-desktop) · [Claude Code](https://github.com/benjamin-di/newsclip-mcp/blob/main/docs/CLIENTS.md#claude-code) · [Cursor](https://github.com/benjamin-di/newsclip-mcp/blob/main/docs/CLIENTS.md#cursor) · [VS Code](https://github.com/benjamin-di/newsclip-mcp/blob/main/docs/CLIENTS.md#vs-code) · [Codex](https://github.com/benjamin-di/newsclip-mcp/blob/main/docs/CLIENTS.md#codex)
+
+To add Newsclip to Claude Code, run this command in your terminal.
+
+```sh
+claude mcp add --transport stdio --scope user newsclip_local -- uvx --python 3.13 --from 'newsclip[local,mcp]' newsclip mcp
 ```
 
-For Codex, add this to `~/.codex/config.toml` instead.
+Reload the client and check that it lists seven Newsclip tools.
 
-```toml
-[mcp_servers.newsclip_local]
-command = "uvx"
-args = ["--python", "3.13", "--from", "newsclip[local,mcp]", "newsclip", "mcp"]
-```
+### Compare two articles
 
-Reload the client and check that it lists seven Newsclip tools. Try these
-three prompts.
+Try these prompts with public news. Results change as stories are published.
 
-1. **Find** — “Search CNBC for energy. Show me up to three headlines and links.”
-2. **Read** — “Read the first article and summarize it. Include the source URL.”
-3. **Keep** — “Save that article. Then find it by title in my archive and reopen it.”
+**1. Compare the reporting**
+
+> Use Newsclip to search CNBC for “energy”. Read the first two full articles.
+> What does each tell me about energy prices? Link each claim to its source.
+> If the stories cover different markets, explain the difference. Flag any
+> article you couldn't read. Don't save anything yet.
+
+**2. Keep one source**
+
+> Save the first article you could read to my Newsclip archive. Give me its
+> exact title and source URL.
+
+**3. Check the source in a new chat**
+
+Replace `TITLE` with the saved title and use the same Newsclip server.
+
+> Search only my Newsclip archive for “TITLE”. Reopen the saved article and
+> tell me what it says about prices. Include the original URL. Don't visit
+> the publisher.
+
+Check that the URL matches the one you saved. The last step uses the archived
+text, even if the publisher has since updated the story.
 
 Local tools run with your user account's access. Only connect clients you trust.
 By default, `get` reads without saving and `save` writes to a private SQLite
@@ -107,6 +111,7 @@ to paid content or rights to redistribute it.
 
 ## Documentation
 
+- [Install from PyPI](https://pypi.org/project/newsclip/) · [MCP client setup and troubleshooting](https://github.com/benjamin-di/newsclip-mcp/blob/main/docs/CLIENTS.md)
 - [CLI and Markdown export](https://github.com/benjamin-di/newsclip-mcp/blob/main/docs/CLI.md) · [Python, HTTP and MCP](https://github.com/benjamin-di/newsclip-mcp/blob/main/docs/API.md)
 - [Sign-in and permissions](https://github.com/benjamin-di/newsclip-mcp/blob/main/docs/AUTHENTICATION.md) · [Shared subscriptions](https://github.com/benjamin-di/newsclip-mcp/blob/main/docs/SHARING.md)
 - [Deployment and backups](https://github.com/benjamin-di/newsclip-mcp/blob/main/docs/DEPLOYMENT.md) · [Upgrades](https://github.com/benjamin-di/newsclip-mcp/blob/main/docs/UPGRADING.md) · [Maintenance](https://github.com/benjamin-di/newsclip-mcp/blob/main/docs/MAINTENANCE.md)

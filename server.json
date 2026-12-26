@@ -1,0 +1,40 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+  "name": "io.github.benjamin-di/newsclip-mcp",
+  "title": "Newsclip MCP",
+  "description": "Search 10 news sources, read with your subscriptions and keep a private article archive.",
+  "version": "2.6.13",
+  "repository": {
+    "url": "https://github.com/benjamin-di/newsclip-mcp",
+    "source": "github"
+  },
+  "packages": [
+    {
+      "registryType": "pypi",
+      "identifier": "newsclip",
+      "version": "2.6.13",
+      "runtimeHint": "uvx",
+      "transport": {
+        "type": "stdio"
+      },
+      "runtimeArguments": [
+        {
+          "type": "named",
+          "name": "--python",
+          "value": "3.13"
+        },
+        {
+          "type": "named",
+          "name": "--with",
+          "value": "newsclip[mcp]"
+        }
+      ],
+      "packageArguments": [
+        {
+          "type": "positional",
+          "value": "mcp"
+        }
+      ]
+    }
+  ]
+}

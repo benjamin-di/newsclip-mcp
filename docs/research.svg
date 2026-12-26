@@ -1,0 +1,41 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1120" height="506" viewBox="0 0 1120 506" role="img" aria-labelledby="title desc">
+  <title id="title">Newsclip — a fictional research example</title>
+  <desc id="desc">An assistant compares three invented articles about a rate cut. Bond yields had already fallen, banks kept mortgage rates steady and policymakers made no promise of another cut. The reader saves all three and later checks the mortgage story in the archive.</desc>
+  <rect width="1120" height="506" rx="14" fill="#f9f5ea"/>
+  <g font-family="Arial, Liberation Sans, sans-serif" fill="#112f35">
+    <g transform="translate(42 21)">
+      <rect x="0" y="5" width="46" height="51" rx="4" fill="#113f41"/>
+      <path d="M9 17h17M9 26h17M9 35h27M9 44h21" stroke="#f9f5ea" stroke-width="3"/>
+      <path d="M34 7v14a8 8 0 0 0 16 0V4a5 5 0 0 0-10 0v15" fill="none" stroke="#df522d" stroke-width="5" stroke-linecap="round"/>
+    </g>
+    <text x="108" y="68" font-family="Georgia, Liberation Serif, serif" font-weight="bold" font-size="52" letter-spacing="-2">Newsclip</text>
+    <text x="1078" y="57" text-anchor="end" font-weight="bold" font-size="18" letter-spacing="2.4" fill="#a5391e">FICTIONAL EXAMPLE</text>
+    <path d="M42 96H1078M42 102H1078" stroke="#113f41" stroke-width="2"/>
+    <text x="42" y="162" font-family="Georgia, Liberation Serif, serif" font-size="46" font-weight="bold">The Fed cut rates. Why didn’t mortgages fall?</text>
+    <g stroke="#b6b9ab" stroke-width="1.5">
+      <path d="M370 200v102M734 200v102"/>
+    </g>
+    <g fill="#a5391e" font-size="19" font-weight="bold" letter-spacing="1.7">
+      <text x="42" y="220">01   BLOOMBERG</text>
+      <text x="406" y="220">02   FINANCIAL TIMES</text>
+      <text x="770" y="220">03   WSJ</text>
+    </g>
+    <g font-size="25">
+      <text x="42" y="261">Bond yields fell before</text>
+      <text x="42" y="294">the announcement.</text>
+      <text x="406" y="261">Officials left the next</text>
+      <text x="406" y="294">rate cut in doubt.</text>
+      <text x="770" y="261">Banks kept 30-year</text>
+      <text x="770" y="294">mortgage rates flat.</text>
+    </g>
+    <path d="M42 329H1078" stroke="#b6b9ab" stroke-width="1.5"/>
+    <text x="42" y="378" font-family="Georgia, Liberation Serif, serif" font-size="30" font-style="italic">Markets may have priced in this cut already. The next one is still uncertain.</text>
+    <path d="M0 412H1120V492Q1120 506 1106 506H14Q0 506 0 492Z" fill="#113f41"/>
+    <path d="M45 441h22v34l-11-8-11 8Z" fill="#ffb48a"/>
+    <text x="86" y="467" fill="#ffcfad" font-size="22" font-weight="bold">3 saved</text>
+    <path d="M206 440v38" stroke="#779894"/>
+    <text x="235" y="467" fill="#fffaf0" font-size="24">Later, from my archive</text>
+    <path d="M495 458h37m-10-10 10 10-10 10" fill="none" stroke="#ffb48a" stroke-width="2.5"/>
+    <text x="559" y="467" fill="#fffaf0" font-size="24" font-weight="bold">Which loan term?  30 years, per WSJ.</text>
+  </g>
+</svg>

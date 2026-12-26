@@ -3,6 +3,18 @@
 All notable changes are recorded here. This project follows Semantic Versioning.
 Earlier releases are recorded in their release tags.
 
+## [2.6.13] - 2026-12-26
+
+### Fixed
+
+- Install the full local server with `newsclip[mcp]`. Existing `newsclip[local,mcp]` setups continue to work, and the base package remains a lightweight remote client.
+- Provide a versioned MCP Registry install command and client guides for Claude Desktop, Claude Code, Cursor, VS Code and Codex.
+
+### Upgrade
+
+- Action required: none.
+- Rollback: compatible with 2.6.12. Use `newsclip[local,mcp]` for local stdio on 2.6.12.
+
 ## [2.6.12] - 2026-12-26
 
 ### Fixed
