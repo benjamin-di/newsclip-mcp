@@ -60,6 +60,7 @@ from .errors import (
     PersistenceError,
     ProviderDefenseError,
     ProviderTransportError,
+    ReadonlyExportError,
     TransportFailure,
     UnsearchableQueryError,
     UsageError,
@@ -96,6 +97,7 @@ from .providers.builtins import (
 from .results import (
     PublicErrorCategory,
     PublicErrorEnvelope,
+    PublicErrorReason,
     public_error,
     public_value,
 )
@@ -1365,6 +1367,34 @@ def archive_restore(
     )
 
 
+@app.command("archive-refresh-readonly")
+def archive_refresh_readonly(
+    json_output: bool = typer.Option(False, "--json", help="Emit JSON."),
+) -> None:
+    """Retry publishing only the derived readonly archive snapshot."""
+
+    def run() -> ArchiveIntegrity:
+        client = _remote_client()
+        if client is not None:
+            return client.archive_refresh_readonly()
+        if build_service is not _default_build_service:
+            with _open_service(build_service) as service:
+                return service.archive_refresh_readonly()
+        return ArchiveStore.refresh_readonly_file(
+            archive_file_path(),
+            readonly_export_path=shared_archive_readonly_path(),
+        )
+
+    _execute(
+        run,
+        json_output=json_output,
+        human_renderer=lambda result: _render_archive_integrity(
+            result,
+            heading="Derived readonly archive export refreshed",
+        ),
+    )
+
+
 @app.command()
 def drift(
     provider: Annotated[
@@ -2543,6 +2573,8 @@ def _human_error_message(
     *,
     error: BaseException | None = None,
 ) -> str:
+    if envelope.reason is PublicErrorReason.READONLY_EXPORT_STALE:
+        return "primary archive committed, but derived readonly export is stale"
     if envelope.category is PublicErrorCategory.PROVIDER_DEFENSE and isinstance(
         error, ProviderDefenseError
     ):
@@ -2657,7 +2689,10 @@ def _human_error_hint(
             "run 'newsclip doctor' and retry when the provider route is healthy"
         ),
         PublicErrorCategory.PERSISTENCE: (
-            "check local state and data permissions before retrying"
+            "do not re-run archive-restore; retry only the derived export with "
+            "'newsclip archive-refresh-readonly' after fixing export permissions"
+            if isinstance(error, ReadonlyExportError)
+            else "check local state and data permissions before retrying"
         ),
     }[category]
 

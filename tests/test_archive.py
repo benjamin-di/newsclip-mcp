@@ -5,6 +5,7 @@ import hashlib
 import sqlite3
 import stat
 import threading
+from contextlib import closing
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
@@ -2076,7 +2077,10 @@ def test_restore_recovers_legacy_wal_header_single_file_backup_on_readonly_mount
 
     # Produce a quiescent single-file backup that still carries WAL header (2, 2)
     # and no -wal/-shm sidecars, matching backups written prior to DELETE-mode fix.
-    with sqlite3.connect(live_path) as src, sqlite3.connect(backup_path) as dst:
+    with (
+        closing(sqlite3.connect(live_path)) as src,
+        closing(sqlite3.connect(backup_path)) as dst,
+    ):
         src.backup(dst)
     assert backup_path.read_bytes()[18:20] == b"\x02\x02"
     assert not Path(f"{backup_path}-wal").exists()
@@ -2356,3 +2360,853 @@ def test_readonly_export_and_restore_reject_archive_aliases_and_journal_sidecar(
         )
     assert export_journal_backup.exists()
     assert export_journal_backup.read_bytes() == backup_bytes_before
+
+
+def _seed_uncheckpointed_wal_archive(target: Path) -> Article:
+    """Write a committed article in WAL mode and exit without checkpointing."""
+    import subprocess
+    import sys
+
+    target.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    writer_script = (
+        "import os, sqlite3, sys\n"
+        "from pathlib import Path\n"
+        "from tests.test_archive import _accepted, _store\n"
+        "target = Path(sys.argv[1])\n"
+        "store = _store(target)\n"
+        "keeper = sqlite3.connect(target)\n"
+        "keeper.execute('SELECT count(*) FROM articles').fetchone()\n"
+        "article, fetch, assessment, extraction = _accepted()\n"
+        "store.save('ft', article, fetch, assessment, extraction)\n"
+        "assert keeper.execute('SELECT count(*) FROM articles').fetchone() == (1,)\n"
+        "os._exit(0)\n"
+    )
+    subprocess.run([sys.executable, "-c", writer_script, str(target)], check=True)
+    wal_path = Path(f"{target}-wal")
+    assert wal_path.exists() and wal_path.stat().st_size > 0
+    article, _, _, _ = _accepted()
+    return article
+
+
+def test_restore_preserves_wal_committed_data_on_interrupted_transfer_and_kill(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import subprocess
+    import sys
+
+    from typer.testing import CliRunner
+
+    from newsclip.cli import app
+
+    # Prepare a valid empty backup to restore over the populated WAL archive.
+    seed_empty = _store(tmp_path / "seed" / "empty.sqlite3")
+    empty_backup = seed_empty.backup(tmp_path / "backup" / "empty.sqlite3")
+
+    # 1) Interrupted mid-transfer via fault_hook preserves WAL-committed article,
+    # raw evidence, FTS search results, and integrity.
+    target_fault = tmp_path / "fault-case" / "archive.sqlite3"
+    expected_article = _seed_uncheckpointed_wal_archive(target_fault)
+
+    def abort_mid_transfer(point: str) -> None:
+        if point == "during_restore_backup":
+            raise OSError("synthetic mid-transfer failure")
+
+    faulting_store = ArchiveStore(
+        target_fault, initialize=False, fault_hook=abort_mid_transfer
+    )
+    with pytest.raises(PersistenceError, match="archive restore failed"):
+        faulting_store.restore(empty_backup)
+
+    reopened = _store(target_fault)
+    assert reopened.integrity_check().ok is True
+    assert reopened.get(expected_article.id) == expected_article
+    assert len(reopened.current_raw_snapshots()) == 1
+    assert reopened.search("capital") == [expected_article]
+
+    # 2) Hard process exit mid-transfer preserves WAL-committed data on reopen.
+    target_kill = tmp_path / "kill-case" / "archive.sqlite3"
+    expected_article_kill = _seed_uncheckpointed_wal_archive(target_kill)
+    kill_script = (
+        "import os, sys\n"
+        "from pathlib import Path\n"
+        "from newsclip.archive import ArchiveStore\n"
+        "target, backup = Path(sys.argv[1]), Path(sys.argv[2])\n"
+        "def kill_mid(point: str) -> None:\n"
+        "    if point == 'during_restore_backup':\n"
+        "        os._exit(137)\n"
+        "ArchiveStore(target, initialize=False, fault_hook=kill_mid).restore(backup)\n"
+    )
+    proc = subprocess.run(
+        [sys.executable, "-c", kill_script, str(target_kill), str(empty_backup)],
+        check=False,
+    )
+    assert proc.returncode == 137
+
+    reopened_kill = _store(target_kill)
+    assert reopened_kill.integrity_check().ok is True
+    assert reopened_kill.get(expected_article_kill.id) == expected_article_kill
+    assert len(reopened_kill.current_raw_snapshots()) == 1
+    assert reopened_kill.search("capital") == [expected_article_kill]
+
+    # 3) CLI archive-restore preserves WAL-committed data when transfer fails
+    # (and succeeds cleanly as a control when unblocked).
+    data_home = tmp_path / "cli-case"
+    target_cli = data_home / "archive.sqlite3"
+    expected_article_cli = _seed_uncheckpointed_wal_archive(target_cli)
+    monkeypatch.setenv("NEWSCLIP_DATA_HOME", str(data_home))
+    monkeypatch.delenv("NEWSCLIP_ARCHIVE_PATH", raising=False)
+    monkeypatch.delenv("NEWSCLIP_SHARED_ARCHIVE", raising=False)
+    monkeypatch.delenv("NEWSCLIP_API_URL", raising=False)
+    monkeypatch.delenv("NEWSCLIP_REMOTE_URL", raising=False)
+
+    monkeypatch.setattr("newsclip.archive._RESTORE_BUSY_TIMEOUT_SECONDS", 0.2)
+    blocker = sqlite3.connect(target_cli, timeout=0.5)
+    try:
+        blocker.execute("BEGIN IMMEDIATE")
+        result = CliRunner().invoke(app, ["archive-restore", str(empty_backup)])
+    finally:
+        blocker.rollback()
+        blocker.close()
+    assert result.exit_code == 6
+    reopened_cli = _store(target_cli)
+    assert reopened_cli.integrity_check().ok is True
+    assert reopened_cli.get(expected_article_cli.id) == expected_article_cli
+    assert reopened_cli.search("capital") == [expected_article_cli]
+
+    # Successful control via CLI.
+    ok_result = CliRunner().invoke(app, ["archive-restore", str(empty_backup)])
+    assert ok_result.exit_code == 0, ok_result.output
+    assert _store(target_cli).inspect_schema()["counts"]["articles"] == 0
+
+
+def test_restore_busy_writer_fails_bounded_and_enforces_exclusive_write(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import subprocess
+    import sys
+    import time
+
+    target = tmp_path / "live" / "archive.sqlite3"
+    store = _store(target)
+    article, fetch, assessment, extraction = _accepted()
+    store.save("ft", article, fetch, assessment, extraction)
+
+    empty_backup = _store(tmp_path / "seed" / "empty.sqlite3").backup(
+        tmp_path / "backup" / "empty.sqlite3"
+    )
+
+    # 1) Active writer holding BEGIN IMMEDIATE causes bounded failure without
+    # routing to the corruption quarantine path.
+    monkeypatch.setattr("newsclip.archive._RESTORE_BUSY_TIMEOUT_SECONDS", 0.2)
+    writer = sqlite3.connect(target, timeout=0.5)
+    try:
+        writer.execute("BEGIN IMMEDIATE")
+        started = time.monotonic()
+        with pytest.raises(PersistenceError, match="archive restore"):
+            ArchiveStore.restore_file(target, empty_backup)
+        elapsed = time.monotonic() - started
+        # Closing an unrelated descriptor in this process can release SQLite's
+        # POSIX locks. An independent process must still see the writer.
+        peer = subprocess.run(
+            [
+                sys.executable,
+                "-c",
+                "import sqlite3, sys\n"
+                "db = sqlite3.connect(sys.argv[1], timeout=0)\n"
+                "try: db.execute('BEGIN IMMEDIATE')\n"
+                "except sqlite3.OperationalError as e: print(e.sqlite_errorname)",
+                str(target),
+            ],
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+        assert peer.stdout.strip() == "SQLITE_BUSY"
+    finally:
+        writer.rollback()
+        writer.close()
+
+    assert elapsed < 3.0
+    assert not list(target.parent.glob(f".{target.name}.corrupt-*"))
+    assert store.integrity_check().ok is True
+    assert store.get(article.id) == article
+
+    # 2) During SQLite backup transfer, destination write ownership is exclusive.
+    concurrent_writer_errors: list[str] = []
+
+    def probe_concurrent_writer(point: str) -> None:
+        if point == "during_restore_backup" and not concurrent_writer_errors:
+            other = sqlite3.connect(target, timeout=0.05)
+            try:
+                other.execute("BEGIN IMMEDIATE")
+                concurrent_writer_errors.append("UNEXPECTED_SUCCESS")
+            except sqlite3.OperationalError as error:
+                concurrent_writer_errors.append(error.sqlite_errorname)
+            finally:
+                other.close()
+
+    ArchiveStore(target, initialize=False, fault_hook=probe_concurrent_writer).restore(
+        empty_backup
+    )
+    assert concurrent_writer_errors == ["SQLITE_BUSY"]
+    assert store.integrity_check().ok is True
+    assert store.inspect_schema()["counts"]["articles"] == 0
+
+
+def test_restore_converts_mismatched_stage_page_size_for_wal_target(
+    tmp_path: Path,
+) -> None:
+    # Build a valid backup with an 8192-byte page size.
+    origin = tmp_path / "origin" / "archive.sqlite3"
+    origin_store = _store(origin)
+    article, fetch, assessment, extraction = _accepted()
+    origin_store.save("ft", article, fetch, assessment, extraction)
+    backup_8k = origin_store.backup(tmp_path / "backup" / "archive-8k.sqlite3")
+    with sqlite3.connect(backup_8k) as conn:
+        conn.execute("PRAGMA page_size = 8192")
+        conn.execute("VACUUM")
+        assert conn.execute("PRAGMA page_size").fetchone()[0] == 8192
+
+    # Restore 8192-page backup into a healthy 4096-page WAL target.
+    target = tmp_path / "live" / "archive.sqlite3"
+    target_store = _store(target)
+    with sqlite3.connect(target) as conn:
+        assert conn.execute("PRAGMA page_size").fetchone()[0] == 4096
+
+    integrity = ArchiveStore.restore_file(target, backup_8k)
+    assert integrity.ok is True
+    with sqlite3.connect(target) as conn:
+        assert conn.execute("PRAGMA page_size").fetchone()[0] == 4096
+        assert conn.execute("PRAGMA journal_mode").fetchone()[0].lower() == "wal"
+    assert target_store.get(article.id) == article
+    assert len(target_store.current_raw_snapshots()) == 1
+    assert target_store.search("capital") == [article]
+
+
+def test_restore_quarantines_corrupt_target_privately_and_recovers_after_interruption(
+    tmp_path: Path,
+) -> None:
+    target = tmp_path / "live" / "archive.sqlite3"
+    store = _store(target)
+    article, fetch, assessment, extraction = _accepted()
+    store.save("ft", article, fetch, assessment, extraction)
+    backup = store.backup(tmp_path / "backup" / "archive.sqlite3")
+
+    corrupt_db_bytes = b"not a sqlite database at all" * 64
+    corrupt_wal_bytes = b"corrupt wal sidecar payload"
+    corrupt_shm_bytes = b"corrupt shm sidecar payload"
+    target.write_bytes(corrupt_db_bytes)
+    Path(f"{target}-wal").write_bytes(corrupt_wal_bytes)
+    Path(f"{target}-shm").write_bytes(corrupt_shm_bytes)
+
+    # 1) Interrupt corrupt replacement after quarantine, before final install.
+    def fail_before_install(point: str) -> None:
+        if point == "before_corrupt_replace":
+            raise OSError("synthetic crash before corrupt replacement install")
+
+    with pytest.raises(PersistenceError, match="archive restore failed"):
+        ArchiveStore(target, initialize=False, fault_hook=fail_before_install).restore(
+            backup
+        )
+
+    assert not target.exists()
+    quarantines = [
+        p for p in target.parent.glob(f".{target.name}.corrupt-*") if p.is_dir()
+    ]
+    assert len(quarantines) == 1
+    qdir = quarantines[0]
+    assert stat.S_IMODE(qdir.stat().st_mode) == 0o700
+    assert (qdir / target.name).read_bytes() == corrupt_db_bytes
+    assert (qdir / f"{target.name}-wal").read_bytes() == corrupt_wal_bytes
+    assert (qdir / f"{target.name}-shm").read_bytes() == corrupt_shm_bytes
+    assert stat.S_IMODE((qdir / target.name).stat().st_mode) == 0o600
+
+    # Opening the archive normally refuses to silently create a fresh empty DB.
+    with pytest.raises(PersistenceError, match="interrupted archive restore"):
+        ArchiveStore(target)
+
+    # 2) Re-running restore recovers cleanly and clears the pending marker.
+    integrity = ArchiveStore.restore_file(target, backup)
+    assert integrity.ok is True
+    assert not (target.parent / f".{target.name}.corrupt-replace.pending").exists()
+    reopened = _store(target)
+    assert reopened.get(article.id) == article
+    assert reopened.search("capital") == [article]
+    # Private quarantine of the original corrupt file set is still retained.
+    assert (qdir / target.name).read_bytes() == corrupt_db_bytes
+
+    # 3) Corrupt interior B-tree page (quick_check failure) also recovers cleanly.
+    with closing(sqlite3.connect(target)) as conn:
+        conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+    raw = bytearray(target.read_bytes())
+    assert len(raw) >= 8192
+    raw[4096:4200] = b"\xff" * 104
+    target.write_bytes(bytes(raw))
+
+    integrity_btree = ArchiveStore.restore_file(target, backup)
+    assert integrity_btree.ok is True
+    assert _store(target).get(article.id) == article
+
+
+def test_restore_refuses_readonly_target_and_orphaned_recovery_files(
+    tmp_path: Path,
+) -> None:
+    import os
+
+    origin = tmp_path / "origin" / "archive.sqlite3"
+    origin_store = _store(origin)
+    article, fetch, assessment, extraction = _accepted()
+    origin_store.save("ft", article, fetch, assessment, extraction)
+    backup = origin_store.backup(tmp_path / "backup" / "archive.sqlite3")
+
+    # 1) Read-only target file must fail without routing to corruption quarantine.
+    ro_target = tmp_path / "ro-live" / "archive.sqlite3"
+    ro_store = _store(ro_target)
+    ro_store.save("ft", article, fetch, assessment, extraction)
+    empty_backup = _store(tmp_path / "seed" / "empty.sqlite3").backup(
+        tmp_path / "backup" / "empty.sqlite3"
+    )
+    os.chmod(ro_target, 0o400)
+    try:
+        with pytest.raises(PersistenceError, match="archive restore failed"):
+            ArchiveStore.restore_file(ro_target, empty_backup)
+    finally:
+        os.chmod(ro_target, 0o600)
+    assert not list(ro_target.parent.glob(f".{ro_target.name}.corrupt-*"))
+    assert ro_store.integrity_check().ok is True
+    assert ro_store.get(article.id) == article
+
+    # 2) Missing target DB with orphaned -wal sidecar must be refused.
+    orphan_target = tmp_path / "orphan-missing" / "archive.sqlite3"
+    orphan_target.parent.mkdir(mode=0o700, parents=True)
+    orphan_wal = Path(f"{orphan_target}-wal")
+    orphan_wal.write_bytes(b"orphaned wal bytes")
+    with pytest.raises(PersistenceError, match="orphaned"):
+        ArchiveStore.restore_file(orphan_target, backup)
+    assert not orphan_target.exists()
+    assert orphan_wal.read_bytes() == b"orphaned wal bytes"
+
+    # 3) Zero-byte target DB with orphaned -wal sidecar must be refused.
+    zero_target = tmp_path / "orphan-zero" / "archive.sqlite3"
+    zero_target.parent.mkdir(mode=0o700, parents=True)
+    zero_target.write_bytes(b"")
+    zero_wal = Path(f"{zero_target}-wal")
+    zero_wal.write_bytes(b"orphaned wal bytes 2")
+    with pytest.raises(PersistenceError, match="orphaned"):
+        ArchiveStore.restore_file(zero_target, backup)
+    assert zero_target.stat().st_size == 0
+    assert zero_wal.read_bytes() == b"orphaned wal bytes 2"
+
+
+def test_restore_preserves_per_user_isolation_and_readonly_snapshot_on_failure(
+    tmp_path: Path,
+) -> None:
+    alice_db = tmp_path / "users" / "alice" / "archive.sqlite3"
+    alice_ro = tmp_path / "shared" / "alice" / "archive.sqlite3"
+    bob_db = tmp_path / "users" / "bob" / "archive.sqlite3"
+
+    alice_store = _store(alice_db, readonly_export_path=alice_ro)
+    bob_store = _store(bob_db)
+    article, fetch, assessment, extraction = _accepted()
+    alice_store.save("ft", article, fetch, assessment, extraction)
+    bob_store.save("ft", article, fetch, assessment, extraction)
+    bob_before = bob_db.read_bytes()
+
+    empty_backup = _store(tmp_path / "seed" / "empty.sqlite3").backup(
+        tmp_path / "backup" / "empty.sqlite3"
+    )
+
+    def fail_mid(point: str) -> None:
+        if point == "during_restore_backup":
+            raise OSError("synthetic mid-transfer failure")
+
+    with pytest.raises(PersistenceError, match="archive restore failed"):
+        ArchiveStore(
+            alice_db,
+            initialize=False,
+            fault_hook=fail_mid,
+            readonly_export_path=alice_ro,
+        ).restore(empty_backup)
+
+    # Failed restore leaves both Alice's primary+snapshot and Bob's archive intact.
+    assert alice_store.get(article.id) == article
+    with sqlite3.connect(alice_ro.as_uri() + "?mode=ro", uri=True) as conn:
+        assert conn.execute("SELECT COUNT(*) FROM articles").fetchone()[0] == 1
+    assert bob_store.get(article.id) == article
+    assert bob_db.read_bytes() == bob_before
+
+    # Successful restore updates Alice's primary+snapshot without touching Bob.
+    integrity = ArchiveStore.restore_file(
+        alice_db, empty_backup, readonly_export_path=alice_ro
+    )
+    assert integrity.ok is True
+    assert alice_store.inspect_schema()["counts"]["articles"] == 0
+    with sqlite3.connect(alice_ro.as_uri() + "?mode=ro", uri=True) as conn:
+        assert conn.execute("SELECT COUNT(*) FROM articles").fetchone()[0] == 0
+    assert bob_store.get(article.id) == article
+
+
+def test_restore_preserves_full_file_set_on_interior_corruption_with_wal(
+    tmp_path: Path,
+) -> None:
+    target = tmp_path / "live" / "archive.sqlite3"
+    expected_article = _seed_uncheckpointed_wal_archive(target)
+    backup = _store(tmp_path / "seed" / "archive.sqlite3").backup(
+        tmp_path / "backup" / "empty.sqlite3"
+    )
+    # Seed a backup that actually has a distinct article so we verify restore content.
+    seed_store = _store(tmp_path / "seed2" / "archive.sqlite3")
+    article, fetch, assessment, extraction = _accepted()
+    seed_store.save("ft", article, fetch, assessment, extraction)
+    backup = seed_store.backup(tmp_path / "backup" / "populated.sqlite3")
+
+    # Corrupt interior B-tree page 1 (after the 100-byte SQLite header) while
+    # keeping the valid 16-byte SQLite header AND non-empty -wal/-shm sidecars.
+    wal_path = Path(f"{target}-wal")
+    shm_path = Path(f"{target}-shm")
+    assert wal_path.exists() and wal_path.stat().st_size > 0
+    raw = bytearray(target.read_bytes())
+    assert raw[:16] == b"SQLite format 3\x00"
+    assert len(raw) >= 4096
+    raw[100:260] = b"\xff" * 160
+    target.write_bytes(bytes(raw))
+
+    orig_db = target.read_bytes()
+    orig_wal = wal_path.read_bytes()
+    orig_shm = shm_path.read_bytes() if shm_path.exists() else None
+
+    integrity = ArchiveStore.restore_file(target, backup)
+    assert integrity.ok is True
+    assert _store(target).get(expected_article.id) == expected_article
+
+    quarantines = [
+        p for p in target.parent.glob(f".{target.name}.corrupt-*") if p.is_dir()
+    ]
+    assert len(quarantines) == 1
+    qdir = quarantines[0]
+    assert stat.S_IMODE(qdir.stat().st_mode) == 0o700
+    assert (qdir / target.name).read_bytes() == orig_db
+    assert (qdir / wal_path.name).read_bytes() == orig_wal
+    if orig_shm is not None:
+        assert (qdir / shm_path.name).read_bytes() == orig_shm
+
+
+def test_restore_requires_quiescence_for_offline_corrupt_recovery(
+    tmp_path: Path,
+) -> None:
+    import subprocess
+    import sys
+
+    from newsclip.private_state import exclusive_lock
+
+    target = tmp_path / "live" / "archive.sqlite3"
+    _seed_uncheckpointed_wal_archive(target)
+    seed_store = _store(tmp_path / "seed" / "archive.sqlite3")
+    article, fetch, assessment, extraction = _accepted()
+    seed_store.save("ft", article, fetch, assessment, extraction)
+    backup = seed_store.backup(tmp_path / "backup" / "archive.sqlite3")
+
+    # Hold a cross-process SQLite connection open on the WAL DB, then corrupt page 2.
+    holder = subprocess.Popen(
+        [
+            sys.executable,
+            "-c",
+            (
+                "import sqlite3, sys\n"
+                "conn = sqlite3.connect(sys.argv[1])\n"
+                "conn.execute('SELECT count(*) FROM articles').fetchone()\n"
+                "print('READY', flush=True)\n"
+                "sys.stdin.readline()\n"
+                "conn.close()\n"
+            ),
+            str(target),
+        ],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        assert holder.stdout is not None
+        assert holder.stdout.readline().strip() == "READY"
+        raw = bytearray(target.read_bytes())
+        raw[100:260] = b"\xff" * 160
+        target.write_bytes(bytes(raw))
+        orig_db = target.read_bytes()
+        orig_wal = Path(f"{target}-wal").read_bytes()
+
+        with pytest.raises(PersistenceError, match="archive restore"):
+            ArchiveStore.restore_file(target, backup)
+        assert not list(target.parent.glob(f".{target.name}.corrupt-*"))
+        assert target.read_bytes() == orig_db
+        assert Path(f"{target}-wal").read_bytes() == orig_wal
+    finally:
+        if holder.stdin is not None:
+            holder.stdin.write("\n")
+            holder.stdin.flush()
+        holder.wait(timeout=5)
+
+    # Active readonly-export lock also blocks offline corrupt recovery.
+    ro_lock = target.parent / f".{target.name}.readonly-export.lock"
+    with (
+        exclusive_lock(ro_lock, timeout_seconds=1),
+        pytest.raises(PersistenceError, match="archive restore"),
+    ):
+        ArchiveStore.restore_file(target, backup)
+    assert not list(target.parent.glob(f".{target.name}.corrupt-*"))
+
+    # Control: once quiescent, offline corrupt recovery succeeds cleanly.
+    integrity = ArchiveStore.restore_file(target, backup)
+    assert integrity.ok is True
+    assert _store(target).get(article.id) == article
+
+
+def test_restore_refuses_symlinks_nonregular_malformed_marker_and_wrong_quarantine(
+    tmp_path: Path,
+) -> None:
+    import json
+    import os
+
+    seed_store = _store(tmp_path / "seed" / "archive.sqlite3")
+    article, fetch, assessment, extraction = _accepted()
+    seed_store.save("ft", article, fetch, assessment, extraction)
+    backup = seed_store.backup(tmp_path / "backup" / "archive.sqlite3")
+
+    # 1) Symlink target is refused without touching link target.
+    real_other = tmp_path / "other.sqlite3"
+    real_other.write_bytes(b"real-other-bytes")
+    sym_target = tmp_path / "sym-target" / "archive.sqlite3"
+    sym_target.parent.mkdir(mode=0o700, parents=True)
+    sym_target.symlink_to(real_other)
+    with pytest.raises(PersistenceError, match="regular file"):
+        ArchiveStore.restore_file(sym_target, backup)
+    assert sym_target.is_symlink()
+    assert real_other.read_bytes() == b"real-other-bytes"
+
+    # 2) Symlink -wal sidecar is refused.
+    sym_wal_target = tmp_path / "sym-wal" / "archive.sqlite3"
+    _store(sym_wal_target)
+    Path(f"{sym_wal_target}-wal").unlink(missing_ok=True)
+    Path(f"{sym_wal_target}-wal").symlink_to(real_other)
+    with pytest.raises(PersistenceError, match="regular file"):
+        ArchiveStore.restore_file(sym_wal_target, backup)
+    assert real_other.read_bytes() == b"real-other-bytes"
+
+    # 3) Non-regular sidecar (FIFO) is refused.
+    fifo_target = tmp_path / "fifo-sidecar" / "archive.sqlite3"
+    _store(fifo_target)
+    fifo_wal = Path(f"{fifo_target}-wal")
+    fifo_wal.unlink(missing_ok=True)
+    os.mkfifo(fifo_wal)
+    with pytest.raises(PersistenceError, match="regular file"):
+        ArchiveStore.restore_file(fifo_target, backup)
+
+    # 4) Malformed JSON pending marker is refused without creating new quarantine.
+    bad_marker_target = tmp_path / "bad-marker" / "archive.sqlite3"
+    bad_marker_target.parent.mkdir(mode=0o700, parents=True)
+    marker = (
+        bad_marker_target.parent / f".{bad_marker_target.name}.corrupt-replace.pending"
+    )
+    marker.write_text("{not valid json", encoding="utf-8")
+    with pytest.raises(PersistenceError, match="marker"):
+        ArchiveStore.restore_file(bad_marker_target, backup)
+    assert not [
+        p
+        for p in bad_marker_target.parent.glob(f".{bad_marker_target.name}.corrupt-*")
+        if p.is_dir()
+    ]
+
+    # 5) Ambiguous pending marker (extra keys) is refused.
+    ambig_target = tmp_path / "ambig-marker" / "archive.sqlite3"
+    ambig_target.parent.mkdir(mode=0o700, parents=True)
+    qdir = ambig_target.parent / f".{ambig_target.name}.corrupt-abc123"
+    qdir.mkdir(mode=0o700)
+    ambig_marker = ambig_target.parent / f".{ambig_target.name}.corrupt-replace.pending"
+    ambig_marker.write_text(
+        json.dumps({"quarantine_dir": qdir.name, "extra": "unexpected"}),
+        encoding="utf-8",
+    )
+    with pytest.raises(PersistenceError, match="marker"):
+        ArchiveStore.restore_file(ambig_target, backup)
+
+    # 6) Wrong quarantine location (outside parent, missing, or symlink) is refused.
+    wrong_target = tmp_path / "wrong-q" / "archive.sqlite3"
+    wrong_target.parent.mkdir(mode=0o700, parents=True)
+    outside_dir = tmp_path / "outside-q"
+    outside_dir.mkdir(mode=0o700)
+    wrong_marker = wrong_target.parent / f".{wrong_target.name}.corrupt-replace.pending"
+    wrong_marker.write_text(
+        json.dumps({"quarantine_dir": f"../{outside_dir.name}"}),
+        encoding="utf-8",
+    )
+    with pytest.raises(PersistenceError, match="marker"):
+        ArchiveStore.restore_file(wrong_target, backup)
+
+    sym_q = wrong_target.parent / f".{wrong_target.name}.corrupt-sym"
+    sym_q.symlink_to(outside_dir)
+    wrong_marker.write_text(
+        json.dumps({"quarantine_dir": sym_q.name}),
+        encoding="utf-8",
+    )
+    with pytest.raises(PersistenceError, match="marker"):
+        ArchiveStore.restore_file(wrong_target, backup)
+
+    # Control: clean fresh target restores cleanly.
+    control_target = tmp_path / "control" / "archive.sqlite3"
+    assert ArchiveStore.restore_file(control_target, backup).ok is True
+    assert _store(control_target).get(article.id) == article
+
+
+def test_restore_refuses_competing_file_overwrite_and_blocks_connect_recreation(
+    tmp_path: Path,
+) -> None:
+    target = tmp_path / "live" / "archive.sqlite3"
+    existing_store = _store(target)
+    article, fetch, assessment, extraction = _accepted()
+    existing_store.save("ft", article, fetch, assessment, extraction)
+    backup = existing_store.backup(tmp_path / "backup" / "archive.sqlite3")
+
+    target.write_bytes(b"corrupt payload" * 32)
+
+    def fail_before_install(point: str) -> None:
+        if point == "before_corrupt_replace":
+            raise OSError("synthetic interruption before install")
+
+    with pytest.raises(PersistenceError, match="archive restore failed"):
+        ArchiveStore(target, initialize=False, fault_hook=fail_before_install).restore(
+            backup
+        )
+    assert not target.exists()
+
+    # An ALREADY-CONSTRUCTED ArchiveStore must NOT silently recreate an empty
+    # primary DB via _connect() while restore is interrupted.
+    with pytest.raises(PersistenceError, match="interrupted archive restore"):
+        existing_store.get(article.id)
+    assert not target.exists()
+    with pytest.raises(PersistenceError, match="interrupted archive restore"):
+        existing_store.integrity_check()
+    assert not target.exists()
+
+    # If a competing file appears right before install, restore must refuse
+    # without overwriting it.
+    def plant_competing_file(point: str) -> None:
+        if point == "before_corrupt_replace":
+            target.write_bytes(b"competing-sentinel-bytes")
+
+    with pytest.raises(PersistenceError, match="competing"):
+        ArchiveStore(target, initialize=False, fault_hook=plant_competing_file).restore(
+            backup
+        )
+    assert target.read_bytes() == b"competing-sentinel-bytes"
+
+    with pytest.raises(PersistenceError, match="interrupted archive restore"):
+        ArchiveStore(target)
+    with pytest.raises(PersistenceError, match="competing"):
+        ArchiveStore.restore_file(target, backup)
+    assert target.read_bytes() == b"competing-sentinel-bytes"
+
+    # Removing the competing file allows interrupted restore to complete cleanly.
+    target.unlink()
+    integrity = ArchiveStore.restore_file(target, backup)
+    assert integrity.ok is True
+    assert existing_store.get(article.id) == article
+
+
+def test_restore_postcommit_readonly_export_failure_owner_api_cli_and_retry(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import json
+
+    from typer.testing import CliRunner
+
+    from newsclip.archive import ReadonlyExportError
+    from newsclip.cli import app
+    from newsclip.extraction import TrafilaturaExtractor
+    from newsclip.providers.registry import ProviderRegistry
+    from newsclip.service import NewsclipService
+
+    # Create two distinct backups: backup1 (1 article) and backup2 (empty).
+    seed1 = _store(tmp_path / "seed1" / "archive.sqlite3")
+    article, fetch, assessment, extraction = _accepted()
+    seed1.save("ft", article, fetch, assessment, extraction)
+    backup1 = seed1.backup(tmp_path / "backups" / "one.sqlite3")
+
+    seed2 = _store(tmp_path / "seed2" / "archive.sqlite3")
+    backup2 = seed2.backup(tmp_path / "backups" / "empty.sqlite3")
+
+    # 1) Owner API (NewsclipService): post-commit readonly export failure raises
+    # ReadonlyExportError while primary is committed, and archive_refresh_readonly
+    # retries only the derived export.
+    api_db = tmp_path / "api" / "archive.sqlite3"
+    api_ro = tmp_path / "api-ro" / "archive-ro.sqlite3"
+    api_store = _store(api_db, readonly_export_path=api_ro)
+    service = NewsclipService(
+        ProviderRegistry([]),
+        object(),  # type: ignore[arg-type]
+        TrafilaturaExtractor(),
+        archive=api_store,
+    )
+
+    # Break readonly export destination with a symlink so publish fails post-commit.
+    decoy = tmp_path / "decoy.sqlite3"
+    decoy.write_bytes(b"")
+    api_ro.unlink()
+    api_ro.symlink_to(decoy)
+
+    with pytest.raises(ReadonlyExportError) as exc_info:
+        service.archive_restore(backup1)
+    assert exc_info.value.operation == "restore"
+    assert api_store.last_readonly_export_error is not None
+    # Primary SQLite archive is already committed with the restored article.
+    assert service.archive_integrity().ok is True
+    assert service.archive_get(article.id) == article
+
+    # Fix destination and retry derived export alone without primary restore.
+    api_ro.unlink()
+    refreshed = service.archive_refresh_readonly()
+    assert refreshed.ok is True
+    assert api_store.last_readonly_export_error is None
+    with sqlite3.connect(api_ro.as_uri() + "?mode=ro", uri=True) as conn:
+        assert conn.execute("SELECT COUNT(*) FROM articles").fetchone()[0] == 1
+
+    # 2) CLI: archive-restore reports primary committed / export stale cleanly
+    # (human and JSON, sanitized), and archive-refresh-readonly repairs export alone.
+    data_home = tmp_path / "cli-home"
+    cli_db = data_home / "archive.sqlite3"
+    cli_ro = tmp_path / "cli-ro" / "shared-ro.sqlite3"
+    _store(cli_db, readonly_export_path=cli_ro).save(
+        "ft", article, fetch, assessment, extraction
+    )
+    monkeypatch.setenv("NEWSCLIP_DATA_HOME", str(data_home))
+    monkeypatch.setenv("NEWSCLIP_SHARED_ARCHIVE", "1")
+    monkeypatch.setenv("NEWSCLIP_SHARED_ARCHIVE_READONLY_PATH", str(cli_ro))
+    monkeypatch.delenv("NEWSCLIP_ARCHIVE_PATH", raising=False)
+    monkeypatch.delenv("NEWSCLIP_API_URL", raising=False)
+    monkeypatch.delenv("NEWSCLIP_REMOTE_URL", raising=False)
+
+    # Break readonly export with a symlink to inject post-commit failure.
+    cli_ro.unlink()
+    cli_ro.symlink_to(decoy)
+
+    human_res = CliRunner().invoke(app, ["archive-restore", str(backup2)])
+    assert human_res.exit_code == 6
+    assert "primary" in human_res.output.lower()
+    assert "stale" in human_res.output.lower()
+    assert "archive-refresh-readonly" in human_res.output
+    assert str(decoy) not in human_res.output
+    assert str(cli_ro) not in human_res.output
+
+    # Primary committed backup2 (0 articles) while readonly export is stale.
+    assert _store(cli_db).inspect_schema()["counts"]["articles"] == 0
+
+    json_res = CliRunner().invoke(app, ["archive-restore", str(backup1), "--json"])
+    assert json_res.exit_code == 6
+    envelope = json.loads(json_res.output)
+    assert envelope["category"] == "persistence"
+    assert envelope["reason"] == "readonly_export_stale"
+    assert envelope["action"] == "repair_local_infrastructure"
+    assert envelope["retryable"] is False
+    assert str(cli_ro) not in json_res.output
+    assert _store(cli_db).get(article.id) == article
+
+    # A failed standalone retry made no new primary commit.
+    retry_failure = CliRunner().invoke(app, ["archive-refresh-readonly", "--json"])
+    assert retry_failure.exit_code == 6
+    assert json.loads(retry_failure.output).get("reason") != "readonly_export_stale"
+
+    # Retry derived export alone via CLI without re-running archive-restore.
+    cli_ro.unlink()
+    retry_res = CliRunner().invoke(app, ["archive-refresh-readonly", "--json"])
+    assert retry_res.exit_code == 0, retry_res.output
+    retry_payload = json.loads(retry_res.output)
+    assert retry_payload["ok"] is True
+    with sqlite3.connect(cli_ro.as_uri() + "?mode=ro", uri=True) as conn:
+        assert conn.execute("SELECT COUNT(*) FROM articles").fetchone()[0] == 1
+
+
+def test_refresh_readonly_requires_configured_destination(tmp_path: Path) -> None:
+    store = _store(tmp_path / "archive.sqlite3")
+    with pytest.raises(PersistenceError, match="not configured"):
+        store.refresh_readonly_snapshot()
+
+
+@pytest.mark.parametrize("state", ["missing", "corrupt", "invalid_schema", "pending"])
+def test_refresh_requires_valid_primary(
+    tmp_path: Path, state: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import json
+
+    from typer.testing import CliRunner
+
+    from newsclip.cli import app
+    from newsclip.errors import ReadonlyExportError
+    from newsclip.service import NewsclipService
+
+    home = tmp_path / "primary"
+    home.mkdir()
+    db = home / "archive.sqlite3"
+    snapshot = tmp_path / "export" / "snapshot.db"
+    snapshot.parent.mkdir()
+    snapshot.write_bytes(b"last good export")
+    if state == "corrupt":
+        db.write_bytes(b"not a database" * 64)
+    elif state == "invalid_schema":
+        with closing(sqlite3.connect(db)) as conn:
+            conn.execute("CREATE TABLE unrelated(x)")
+    elif state == "pending":
+        _store(db)
+        (home / ".archive.sqlite3.corrupt-replace.pending").touch()
+    original = db.read_bytes() if db.exists() else None
+    store = _store(db, initialize=False, readonly_export_path=snapshot)
+    service = NewsclipService(
+        ProviderRegistry([]),
+        object(),  # type: ignore[arg-type]
+        TrafilaturaExtractor(),
+        archive=store,
+    )
+    monkeypatch.setenv("NEWSCLIP_DATA_HOME", str(home))
+    monkeypatch.setenv("NEWSCLIP_SHARED_ARCHIVE", "1")
+    monkeypatch.setenv("NEWSCLIP_SHARED_ARCHIVE_READONLY_PATH", str(snapshot))
+    for key in ("NEWSCLIP_ARCHIVE_PATH", "NEWSCLIP_API_URL", "NEWSCLIP_REMOTE_URL"):
+        monkeypatch.delenv(key, raising=False)
+    human = CliRunner().invoke(app, ["archive-refresh-readonly"])
+    assert human.exit_code == 6
+    assert "primary archive committed" not in human.output.lower()
+    assert "do not re-run archive-restore" not in human.output.lower()
+    result = CliRunner().invoke(app, ["archive-refresh-readonly", "--json"])
+    assert result.exit_code == 6
+    error = json.loads(result.output)
+    assert error["category"] == "persistence"
+    assert error.get("reason") != "readonly_export_stale"
+    with pytest.raises(PersistenceError) as exc:
+        service.archive_refresh_readonly()
+    assert not isinstance(exc.value, ReadonlyExportError)
+    assert snapshot.read_bytes() == b"last good export"
+    assert (db.read_bytes() if db.exists() else None) == original
+
+
+def test_restore_crash_at_marker_removal_leaves_no_live_quarantine_link(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    backup = _store(tmp_path / "seed" / "archive.db").backup(tmp_path / "backup.db")
+    db = tmp_path / "archive.db"
+    db.write_bytes(b"corrupt" * 100)
+    marker = tmp_path / ".archive.db.corrupt-replace.pending"
+    unlink = Path.unlink
+
+    def interrupt(path: Path, missing_ok: bool = False) -> None:
+        if path == marker:
+            raise OSError("interrupted before marker removal")
+        unlink(path, missing_ok=missing_ok)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "unlink", interrupt)
+        with pytest.raises(PersistenceError, match="archive restore failed"):
+            ArchiveStore.restore_file(db, backup)
+    assert marker.exists()
+    assert db.stat().st_nlink == 1
+    assert ArchiveStore.restore_file(db, backup).ok
+    assert not marker.exists()
+    assert db.stat().st_nlink == 1

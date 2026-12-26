@@ -139,6 +139,22 @@ database or its WAL independently. Use `archive-integrity` to check the archive
 and `archive-restore` to restore a compatible backup. These administration
 commands run locally on the server, not through a remote client.
 
+Keep a verified `archive-backup` copy before restoring a healthy archive.
+`archive-restore` uses SQLite backup so a failed transfer preserves committed
+data, including changes in the write-ahead log. Allow space for temporary
+copies of both archives. Stop readers, writers and export jobs before
+recovering a corrupt archive. Recovery checks a private copy and locks
+the original database and sidecars before moving them into a private
+quarantine directory. Keep that directory until you have verified recovery.
+
+After an interruption, inspect the primary with `archive-integrity`.
+An interrupted quarantine blocks normal access. With the archive still offline,
+retry with the same verified backup. If recovery reports a competing file,
+preserve both sets for manual reconciliation. Never mix an old WAL with a new
+database. If the command reports `readonly_export_stale`, the primary already
+committed. Repair the export destination and run `archive-refresh-readonly`
+to rebuild only the derived snapshot.
+
 Keep session/profile backups separate from article backups and protect them as
 credentials. Never attach them to an issue. A fresh installation can reconnect
 subscriptions without recovering profiles.

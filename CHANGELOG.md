@@ -3,6 +3,22 @@
 All notable changes are recorded here. This project follows Semantic Versioning.
 Earlier releases are recorded in their release tags.
 
+## [2.8.0] - 2026-12-27
+
+### Added
+
+- Use `newsclip archive-refresh-readonly` to rebuild the derived snapshot after an export failure. The `readonly_export_stale` error distinguishes a committed primary from a failed export.
+
+### Fixed
+
+- Keep committed articles and evidence through interrupted archive restores. Use SQLite transactions for healthy targets and retain corrupt files privately during offline recovery.
+- Refuse ambiguous recovery files and competing replacements. Restore requires local storage with POSIX locking and hard links, plus space for temporary copies of the source and destination.
+
+### Upgrade
+
+- Action required: none.
+- Rollback: Compatible with the 2.7.0 archive format. Resolve pending recoveries and verify the primary and snapshot before reverting. Version 2.7.0 cannot resume a quarantined restore or retry the export separately.
+
 ## [2.7.0] - 2026-12-27
 
 ### Changed

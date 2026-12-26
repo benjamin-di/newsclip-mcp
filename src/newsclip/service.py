@@ -2503,6 +2503,12 @@ class NewsclipService:
         archive.restore(source)
         return archive.integrity_check()
 
+    def archive_refresh_readonly(self) -> ArchiveIntegrity:
+        """Retry publishing the derived readonly archive snapshot alone."""
+
+        archive = self._require_archive()
+        return archive.refresh_readonly_snapshot()
+
     def archive_drift(self, provider: str | None = None) -> DriftReport:
         """Re-assess archived raw fetches against their stored assessments.
 

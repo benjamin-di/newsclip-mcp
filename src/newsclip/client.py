@@ -226,6 +226,7 @@ class NewsclipClient:
         if name in {
             "archive_backup",
             "archive_restore",
+            "archive_refresh_readonly",
             "archive_drift",
             "login",
             "session_checkpoint",

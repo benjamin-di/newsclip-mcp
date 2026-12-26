@@ -7,13 +7,18 @@ import hashlib
 import json
 import os
 import re
+import shutil
 import sqlite3
 import stat
+import subprocess
+import sys
 import tempfile
+import time
 import unicodedata
+import uuid
 import zlib
 from collections.abc import Callable, Iterator
-from contextlib import suppress
+from contextlib import contextmanager, suppress
 from functools import lru_cache
 from pathlib import Path
 from typing import Any
@@ -22,7 +27,13 @@ from pydantic import ValidationError
 
 from .articles import build_article
 from .contracts import ExtractionEngine
-from .errors import ContentNotFullError, PersistenceError
+from .errors import (
+    ContentNotFullError,
+    PersistenceError,
+)
+from .errors import (
+    ReadonlyExportError as ReadonlyExportError,
+)
 from .models import (
     AccessState,
     ArchiveIntegrity,
@@ -32,7 +43,7 @@ from .models import (
     ExtractedArticle,
     RawFetch,
 )
-from .private_state import exclusive_lock
+from .private_state import PrivateStateError, exclusive_lock
 from .providers.base import (
     ProviderNativeExtraction,
     ProviderNativeExtractionState,
@@ -43,6 +54,10 @@ SCHEMA_VERSION = 4
 #: Every schema version a backup may carry into a restore. Older versions
 #: are migrated forward on the staged copy before it replaces the archive.
 _RESTORABLE_SCHEMA_VERSIONS = frozenset({1, 2, 3, SCHEMA_VERSION})
+_VALID_SQLITE_PAGE_SIZES = frozenset({512, 1024, 2048, 4096, 8192, 16384, 32768, 65536})
+_RESTORE_BUSY_TIMEOUT_SECONDS = 5.0
+_RESTORE_BACKUP_PAGES = 4
+_RESTORE_BACKUP_SLEEP_SECONDS = 0.05
 # v4 keys each full-text row by its FTS rowid, which equals the article's
 # current extraction id (an INTEGER PRIMARY KEY, so VACUUM cannot renumber
 # it). `article_id` is UNINDEXED in FTS5, so deleting by it scanned the whole
@@ -280,21 +295,6 @@ CREATE VIRTUAL TABLE article_fts USING fts5(
 """
 
 
-class ReadonlyExportError(PersistenceError):
-    """Post-commit readonly snapshot export failed after primary SQLite succeeded."""
-
-    def __init__(
-        self,
-        message: str = "readonly archive snapshot failed",
-        *,
-        operation: str,
-        article: Article | None = None,
-    ) -> None:
-        super().__init__(message)
-        self.operation = operation
-        self.article = article
-
-
 class ArchiveStore:
     """One private SQLite database containing raw evidence and accepted revisions."""
 
@@ -342,6 +342,22 @@ class ArchiveStore:
         )
         store.restore(source)
         return store.integrity_check()
+
+    @classmethod
+    def refresh_readonly_file(
+        cls,
+        target: Path,
+        *,
+        readonly_export_path: Path | None = None,
+    ) -> ArchiveIntegrity:
+        """Retry publishing the derived readonly snapshot without touching primary."""
+
+        store = cls(
+            target,
+            initialize=False,
+            readonly_export_path=readonly_export_path,
+        )
+        return store.refresh_readonly_snapshot()
 
     def save(
         self,
@@ -896,45 +912,116 @@ class ArchiveStore:
                 self._migrate_v2_to_v3(staged)
             if source_version < SCHEMA_VERSION:
                 self._migrate_v3_to_v4(staged)
-            staged.execute("PRAGMA foreign_keys=ON")
-            self._validate_schema(staged)
-            if staged.execute("PRAGMA foreign_key_check").fetchone():
-                raise PersistenceError("restore source is not a valid archive backup")
-            try:
-                self._validate_backup_contents(staged)
-            except (
-                EOFError,
-                OSError,
-                PersistenceError,
-                TypeError,
-                ValueError,
-                zlib.error,
-            ) as error:
-                raise PersistenceError(
-                    "restore source is not a valid archive backup"
-                ) from error
+            staged.execute("PRAGMA journal_mode=DELETE")
+            self._validate_staged_database(staged)
             staged.commit()
-            staged.close()
-            staged = None
-            with staged_path.open("rb") as handle:
-                os.fsync(handle.fileno())
             os.chmod(staged_path, 0o600)
+            source_connection.close()
+            source_connection = None
+
+            pending_marker = self._corrupt_replace_marker_path()
+            recovery_sidecars = _recovery_sidecar_paths(self.path)
             with exclusive_lock(
                 self.path.parent / f".{self.path.name}.init.lock",
-                timeout_seconds=30,
+                timeout_seconds=_RESTORE_BUSY_TIMEOUT_SECONDS,
             ):
-                for sidecar in (Path(f"{self.path}-wal"), Path(f"{self.path}-shm")):
-                    sidecar.unlink(missing_ok=True)
-                os.replace(staged_path, self.path)
-                staged_path = None
-                os.chmod(self.path, 0o600)
-                _fsync_directory(self.path.parent)
-                destination = self._connect()
-                destination.execute("PRAGMA journal_mode=WAL")
-                destination.commit()
+                target_stat = _require_regular_if_present(
+                    self.path, label="archive target"
+                )
+                sidecar_stats = {
+                    sidecar: _require_regular_if_present(
+                        sidecar, label="archive recovery sidecar"
+                    )
+                    for sidecar in recovery_sidecars
+                }
+                marker_stat = _require_regular_if_present(
+                    pending_marker, label="restore marker"
+                )
+                existing_quarantine_dir = (
+                    self._validate_pending_marker(pending_marker)
+                    if marker_stat is not None
+                    else None
+                )
+                pre_snapshot = _snapshot_file_stats(
+                    self.path, target_stat, sidecar_stats
+                )
+                if target_stat is None:
+                    if existing_quarantine_dir is not None:
+                        with self._acquire_offline_recovery_quiescence(pre_snapshot):
+                            staged.close()
+                            staged = None
+                            staged_path = self._replace_corrupt_target(
+                                staged_path,
+                                pending_marker,
+                                quarantine_dir=existing_quarantine_dir,
+                            )
+                    elif any(st is not None for st in sidecar_stats.values()):
+                        raise PersistenceError(
+                            "refusing restore over orphaned archive recovery files"
+                        )
+                    else:
+                        staged.close()
+                        staged = None
+                        staged_path = self._install_fresh_target(staged_path)
+                else:
+                    if (
+                        target_stat.st_size == 0
+                        and existing_quarantine_dir is None
+                        and any(st is not None for st in sidecar_stats.values())
+                    ):
+                        raise PersistenceError(
+                            "refusing restore over orphaned archive recovery files"
+                        )
+                    physically_corrupt = self._classify_target_on_copy(pre_snapshot)
+                    if physically_corrupt:
+                        with self._acquire_offline_recovery_quiescence(pre_snapshot):
+                            staged.close()
+                            staged = None
+                            staged_path = self._replace_corrupt_target(
+                                staged_path,
+                                pending_marker,
+                                quarantine_dir=existing_quarantine_dir,
+                            )
+                    else:
+                        destination, dest_page_size = (
+                            self._open_healthy_restore_target()
+                        )
+                        self._match_stage_page_size(staged, dest_page_size)
+                        deadline = time.monotonic() + _RESTORE_BUSY_TIMEOUT_SECONDS
+
+                        def _backup_progress(
+                            status: int, remaining: int, _total: int
+                        ) -> None:
+                            if status in (
+                                sqlite3.SQLITE_BUSY,
+                                sqlite3.SQLITE_LOCKED,
+                            ):
+                                if time.monotonic() >= deadline:
+                                    raise PersistenceError(
+                                        "archive restore timed out waiting for target"
+                                    )
+                                return
+                            if remaining > 0:
+                                self._fault("during_restore_backup")
+
+                        staged.backup(
+                            destination,
+                            pages=_RESTORE_BACKUP_PAGES,
+                            progress=_backup_progress,
+                            sleep=_RESTORE_BACKUP_SLEEP_SECONDS,
+                        )
+                        destination.execute("PRAGMA journal_mode=WAL")
+                        destination.commit()
+                        destination.close()
+                        destination = None
+                        if existing_quarantine_dir is not None:
+                            self._finish_corrupt_install(
+                                existing_quarantine_dir, pending_marker
+                            )
+            self._enforce_modes()
         except PersistenceError:
             raise
-        except (sqlite3.Error, OSError) as error:
+        except (sqlite3.Error, OSError, PrivateStateError) as error:
             raise PersistenceError("archive restore failed") from error
         finally:
             if destination is not None:
@@ -944,10 +1031,344 @@ class ArchiveStore:
             if source_connection is not None:
                 source_connection.close()
             _discard_sqlite_temporary(staged_path)
-            self._enforce_modes()
         if not self.integrity_check().ok:
             raise PersistenceError("restored archive failed integrity check")
         self._refresh_readonly_snapshot(operation="restore")
+
+    def _corrupt_replace_marker_path(self) -> Path:
+        return self.path.parent / f".{self.path.name}.corrupt-replace.pending"
+
+    def _validate_staged_database(self, staged: sqlite3.Connection) -> None:
+        staged.execute("PRAGMA foreign_keys=ON")
+        if staged.execute("PRAGMA integrity_check").fetchone()[0] != "ok":
+            raise PersistenceError("restore source is not a valid archive backup")
+        self._validate_schema(staged)
+        if staged.execute("PRAGMA foreign_key_check").fetchone():
+            raise PersistenceError("restore source is not a valid archive backup")
+        try:
+            self._validate_backup_contents(staged)
+        except (
+            EOFError,
+            OSError,
+            PersistenceError,
+            TypeError,
+            ValueError,
+            zlib.error,
+        ) as error:
+            raise PersistenceError(
+                "restore source is not a valid archive backup"
+            ) from error
+
+    def _classify_target_on_copy(
+        self, pre_snapshot: dict[Path, tuple[int, int, int, int]]
+    ) -> bool:
+        """Classify an existing target on an isolated copy without mutating live files.
+
+        Returns True only for explicit SQLite physical corruption
+        (non-SQLite header, ``SQLITE_NOTADB``/``SQLITE_CORRUPT``, or failed
+        ``PRAGMA quick_check(1)``) on a stable copy. If live files change
+        during copying or SQLite reports an uncertain error, refuse the input.
+        """
+        probe_dir = Path(
+            tempfile.mkdtemp(
+                prefix=f".{self.path.name}.probe-",
+                dir=self.path.parent,
+            )
+        )
+        os.chmod(probe_dir, 0o700)
+        probe_conn: sqlite3.Connection | None = None
+        try:
+            result = subprocess.run(
+                [
+                    sys.executable,
+                    "-I",
+                    _ARCHIVE_FILES,
+                    probe_dir.resolve(),
+                    *pre_snapshot,
+                ],
+                stderr=subprocess.DEVNULL,
+                check=False,
+            )
+            if result.returncode:
+                raise PersistenceError("archive restore failed to copy target")
+            post_snapshot = self._current_file_stats()
+            if post_snapshot != pre_snapshot:
+                raise PersistenceError("archive restore target changed during probe")
+
+            probe_db = probe_dir / self.path.name
+            with probe_db.open("rb") as handle:
+                header = handle.read(16)
+            if header and header != b"SQLite format 3\x00":
+                return True
+
+            try:
+                probe_conn = sqlite3.connect(probe_db)
+                int(probe_conn.execute("PRAGMA page_size").fetchone()[0])
+                quick_check = str(
+                    probe_conn.execute("PRAGMA quick_check(1)").fetchone()[0]
+                )
+            except sqlite3.Error as error:
+                if _is_physical_corruption_error(error):
+                    return True
+                raise PersistenceError("archive restore failed") from error
+            return quick_check != "ok"
+        except PersistenceError:
+            raise
+        except OSError as error:
+            raise PersistenceError("archive restore failed") from error
+        finally:
+            if probe_conn is not None:
+                probe_conn.close()
+            shutil.rmtree(probe_dir, ignore_errors=True)
+
+    def _open_healthy_restore_target(self) -> tuple[sqlite3.Connection, int]:
+        """Open a healthy live target with bounded busy handling."""
+        connection: sqlite3.Connection | None = None
+        try:
+            connection = sqlite3.connect(
+                f"{self.path.resolve().as_uri()}?mode=rw",
+                uri=True,
+                timeout=_RESTORE_BUSY_TIMEOUT_SECONDS,
+            )
+            connection.execute(
+                f"PRAGMA busy_timeout = {int(_RESTORE_BUSY_TIMEOUT_SECONDS * 1000)}"
+            )
+            connection.execute("BEGIN IMMEDIATE")
+            dest_page_size = int(connection.execute("PRAGMA page_size").fetchone()[0])
+            connection.rollback()
+            return (connection, dest_page_size)
+        except sqlite3.Error as error:
+            if connection is not None:
+                connection.close()
+            raise PersistenceError("archive restore failed") from error
+
+    def _current_file_stats(self) -> dict[Path, tuple[int, int, int, int]]:
+        target_stat = _require_regular_if_present(self.path, label="archive target")
+        sidecar_stats = {
+            sidecar: _require_regular_if_present(
+                sidecar, label="archive recovery sidecar"
+            )
+            for sidecar in _recovery_sidecar_paths(self.path)
+        }
+        return _snapshot_file_stats(self.path, target_stat, sidecar_stats)
+
+    @contextmanager
+    def _acquire_offline_recovery_quiescence(
+        self,
+        expected_snapshot: dict[Path, tuple[int, int, int, int]],
+    ) -> Iterator[None]:
+        """Keep the entire original file set locked until quarantine is durable."""
+        ro_lock_path = self.path.parent / f".{self.path.name}.readonly-export.lock"
+        with (
+            exclusive_lock(ro_lock_path, timeout_seconds=0),
+            subprocess.Popen(
+                [sys.executable, "-I", _ARCHIVE_FILES, "lock", *expected_snapshot],
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+            ) as guard,
+        ):
+            assert guard.stdout is not None
+            if (
+                guard.stdout.readline() != b"locked\n"
+                or self._current_file_stats() != expected_snapshot
+            ):
+                raise PersistenceError(
+                    "archive restore requires quiescent target for offline recovery"
+                )
+            yield
+
+    def _match_stage_page_size(
+        self, staged: sqlite3.Connection, dest_page_size: int
+    ) -> None:
+        if dest_page_size not in _VALID_SQLITE_PAGE_SIZES:
+            raise PersistenceError(
+                "archive restore failed: unsupported target page size"
+            )
+        staged_page_size = int(staged.execute("PRAGMA page_size").fetchone()[0])
+        if staged_page_size == dest_page_size:
+            return
+        staged.execute(f"PRAGMA page_size = {dest_page_size}")
+        staged.execute("VACUUM")
+        converted_page_size = int(staged.execute("PRAGMA page_size").fetchone()[0])
+        if converted_page_size != dest_page_size:
+            raise PersistenceError(
+                "archive restore failed: could not match target page size"
+            )
+        self._validate_staged_database(staged)
+        staged.commit()
+
+    def _install_fresh_target(self, staged_path: Path) -> Path | None:
+        with staged_path.open("rb") as handle:
+            os.fsync(handle.fileno())
+        os.chmod(staged_path, 0o600)
+        _install_without_overwrite(staged_path, self.path)
+        os.chmod(self.path, 0o600)
+        _fsync_directory(self.path.parent)
+        destination = self._connect()
+        try:
+            destination.execute("PRAGMA journal_mode=WAL")
+            destination.commit()
+        finally:
+            destination.close()
+        return None
+
+    def _validate_pending_marker(self, pending_marker: Path) -> Path:
+        prefix = f".{self.path.name}.corrupt-"
+        try:
+            fd = os.open(pending_marker, os.O_RDONLY | os.O_NOFOLLOW)
+            with os.fdopen(fd, "r", encoding="utf-8") as handle:
+                payload = json.load(handle)
+        except (OSError, ValueError, TypeError) as error:
+            raise PersistenceError(
+                "archive restore refused: malformed restore marker"
+            ) from error
+        if not isinstance(payload, dict) or set(payload) != {
+            "quarantine_dir",
+            "original",
+            "installing",
+        }:
+            raise PersistenceError("archive restore refused: ambiguous restore marker")
+        raw_name = payload["quarantine_dir"]
+        if (
+            not isinstance(raw_name, str)
+            or not raw_name.startswith(prefix)
+            or len(raw_name) <= len(prefix)
+            or "/" in raw_name
+            or "\\" in raw_name
+            or "\x00" in raw_name
+            or Path(raw_name).name != raw_name
+        ):
+            raise PersistenceError(
+                "archive restore refused: invalid quarantine location in restore marker"
+            )
+        candidate = self.path.parent / raw_name
+        q_stat = _lstat_if_exists(candidate)
+        if (
+            q_stat is None
+            or not stat.S_ISDIR(q_stat.st_mode)
+            or candidate.parent != self.path.parent
+            or candidate.resolve() != (self.path.parent.resolve() / raw_name)
+        ):
+            raise PersistenceError(
+                "archive restore refused: invalid quarantine location in restore marker"
+            )
+        for key in ("original", "installing"):
+            identity = payload[key]
+            if (
+                not isinstance(identity, list)
+                or len(identity) != 2
+                or not all(type(n) is int for n in identity)
+            ):
+                raise PersistenceError(
+                    "archive restore refused: malformed restore marker"
+                )
+        current = _lstat_if_exists(self.path)
+        if current and [current.st_dev, current.st_ino] not in (
+            payload["original"],
+            payload["installing"],
+        ):
+            raise PersistenceError(
+                "archive restore refused: competing archive file appeared"
+            )
+        return candidate
+
+    def _create_corrupt_quarantine_dir(self) -> Path:
+        quarantine_dir = Path(
+            tempfile.mkdtemp(
+                prefix=f".{self.path.name}.corrupt-",
+                dir=self.path.parent,
+            )
+        )
+        os.chmod(quarantine_dir, 0o700)
+        return quarantine_dir
+
+    def _write_pending_marker(
+        self, pending_marker: Path, quarantine_dir: Path, staged_path: Path
+    ) -> None:
+        descriptor, temp_name = tempfile.mkstemp(
+            prefix=f".{pending_marker.name}.",
+            suffix=".tmp",
+            dir=self.path.parent,
+        )
+        temp_path = Path(temp_name)
+        try:
+            with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
+                original = (
+                    _lstat_if_exists(self.path)
+                    or (quarantine_dir / self.path.name).stat()
+                )
+                staged = staged_path.stat()
+                json.dump(
+                    {
+                        "quarantine_dir": quarantine_dir.name,
+                        "original": [original.st_dev, original.st_ino],
+                        "installing": [staged.st_dev, staged.st_ino],
+                    },
+                    handle,
+                )
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.chmod(temp_path, 0o600)
+            os.replace(temp_path, pending_marker)
+            os.chmod(pending_marker, 0o600)
+            _fsync_directory(self.path.parent)
+        except OSError:
+            _discard_temporary(temp_path)
+            raise
+
+    def _replace_corrupt_target(
+        self,
+        staged_path: Path,
+        pending_marker: Path,
+        *,
+        quarantine_dir: Path | None = None,
+    ) -> Path | None:
+        """Retain the corrupt file set privately and install staged DB safely."""
+        with staged_path.open("rb") as handle:
+            os.fsync(handle.fileno())
+        os.chmod(staged_path, 0o600)
+        if quarantine_dir is None:
+            quarantine_dir = self._create_corrupt_quarantine_dir()
+        # Keep the staged inode allocated while the marker can name it, even
+        # if installation fails and restore's temporary path is discarded.
+        installing = quarantine_dir / ".installing"
+        installing.unlink(missing_ok=True)
+        os.link(staged_path, installing)
+        _fsync_directory(quarantine_dir)
+        self._write_pending_marker(pending_marker, quarantine_dir, staged_path)
+        for candidate in (self.path, *_recovery_sidecar_paths(self.path)):
+            if _lstat_if_exists(candidate) is None:
+                continue
+            archived_copy = _move_into_quarantine_without_overwrite(
+                candidate, quarantine_dir
+            )
+            with suppress(OSError):
+                os.chmod(archived_copy, 0o600)
+        _fsync_directory(quarantine_dir)
+        _fsync_directory(self.path.parent)
+        self._fault("before_corrupt_replace")
+        _install_without_overwrite(staged_path, self.path)
+        os.chmod(self.path, 0o600)
+        _fsync_directory(self.path.parent)
+        destination = self._connect(allow_pending_marker=True)
+        try:
+            destination.execute("PRAGMA journal_mode=WAL")
+            destination.commit()
+        finally:
+            destination.close()
+        self._finish_corrupt_install(quarantine_dir, pending_marker)
+        return None
+
+    def _finish_corrupt_install(
+        self, quarantine_dir: Path, pending_marker: Path
+    ) -> None:
+        # The live path now pins the installed inode. Keep recovery pending
+        # until its temporary hard link is durably gone.
+        (quarantine_dir / ".installing").unlink(missing_ok=True)
+        _fsync_directory(quarantine_dir)
+        pending_marker.unlink(missing_ok=True)
+        _fsync_directory(self.path.parent)
 
     def export_markdown(self, article: Article, path: Path) -> Path:
         """Atomically export only the currently committed article revision."""
@@ -1043,6 +1464,10 @@ class ArchiveStore:
                 timeout_seconds=30,
             )
             lock.__enter__()
+            if _lstat_if_exists(self._corrupt_replace_marker_path()) is not None:
+                raise PersistenceError(
+                    "interrupted archive restore requires re-running restore"
+                )
             if not self.path.exists():
                 descriptor = os.open(
                     self.path, os.O_CREAT | os.O_EXCL | os.O_RDWR, 0o600
@@ -1341,6 +1766,17 @@ class ArchiveStore:
         self.last_readonly_export_error = None
         return destination
 
+    def refresh_readonly_snapshot(self) -> ArchiveIntegrity:
+        """Retry publishing only the derived readonly archive snapshot."""
+        if self._readonly_export_path is None:
+            raise PersistenceError("readonly archive export is not configured")
+        integrity = self.integrity_check()
+        if not integrity.ok:
+            raise PersistenceError("archive integrity check failed")
+        # A standalone retry has no primary commit to report, even on export failure.
+        self.publish_readonly_snapshot()
+        return integrity
+
     def _refresh_readonly_snapshot(
         self,
         *,
@@ -1359,9 +1795,19 @@ class ArchiveStore:
                 article=article,
             ) from error
 
-    def _connect(self) -> sqlite3.Connection:
+    def _connect(self, *, allow_pending_marker: bool = False) -> sqlite3.Connection:
+        if (
+            not allow_pending_marker
+            and _lstat_if_exists(self._corrupt_replace_marker_path()) is not None
+        ):
+            raise PersistenceError(
+                "interrupted archive restore requires re-running restore"
+            )
+        if _lstat_if_exists(self.path) is None:
+            raise PersistenceError("archive database is missing")
         try:
-            connection = sqlite3.connect(self.path, timeout=30)
+            uri = f"{self.path.resolve().as_uri()}?mode=rw"
+            connection = sqlite3.connect(uri, uri=True, timeout=30)
             connection.row_factory = sqlite3.Row
             connection.execute("PRAGMA foreign_keys=ON")
             return connection
@@ -2128,6 +2574,89 @@ def _discard_temporary(path: Path | None) -> None:
         return
     with suppress(OSError):
         path.unlink(missing_ok=True)
+
+
+def _recovery_sidecar_paths(path: Path) -> tuple[Path, ...]:
+    return (
+        Path(f"{path}-wal"),
+        Path(f"{path}-shm"),
+        Path(f"{path}-journal"),
+    )
+
+
+def _lstat_if_exists(path: Path) -> os.stat_result | None:
+    try:
+        return os.lstat(path)
+    except FileNotFoundError:
+        return None
+
+
+def _require_regular_if_present(path: Path, *, label: str) -> os.stat_result | None:
+    file_stat = _lstat_if_exists(path)
+    if file_stat is None:
+        return None
+    if not stat.S_ISREG(file_stat.st_mode):
+        raise PersistenceError(
+            f"archive restore refused: {label} must be a regular file"
+        )
+    return file_stat
+
+
+def _snapshot_file_stats(
+    target: Path,
+    target_stat: os.stat_result | None,
+    sidecar_stats: dict[Path, os.stat_result | None],
+) -> dict[Path, tuple[int, int, int, int]]:
+    snapshot: dict[Path, tuple[int, int, int, int]] = {}
+    if target_stat is not None:
+        snapshot[target] = (
+            target_stat.st_dev,
+            target_stat.st_ino,
+            target_stat.st_size,
+            target_stat.st_mtime_ns,
+        )
+    for sidecar, sidecar_stat in sidecar_stats.items():
+        if sidecar_stat is not None:
+            snapshot[sidecar] = (
+                sidecar_stat.st_dev,
+                sidecar_stat.st_ino,
+                sidecar_stat.st_size,
+                sidecar_stat.st_mtime_ns,
+            )
+    return snapshot
+
+
+_ARCHIVE_FILES = Path(__file__).with_name("_archive_files.py")
+
+
+def _install_without_overwrite(staged_path: Path, destination: Path) -> None:
+    try:
+        os.link(staged_path, destination)
+    except FileExistsError as error:
+        raise PersistenceError(
+            "archive restore refused: competing archive file appeared"
+        ) from error
+    staged_path.unlink(missing_ok=True)
+
+
+def _move_into_quarantine_without_overwrite(source: Path, quarantine_dir: Path) -> Path:
+    for attempt in range(16):
+        name = source.name if attempt == 0 else f"{source.name}.{uuid.uuid4().hex[:8]}"
+        destination = quarantine_dir / name
+        try:
+            os.link(source, destination)
+        except FileExistsError:
+            continue
+        source.unlink()
+        return destination
+    raise PersistenceError("archive restore failed")
+
+
+def _is_physical_corruption_error(error: sqlite3.Error) -> bool:
+    code = getattr(error, "sqlite_errorcode", None)
+    if code is None:
+        return False
+    return (code & 0xFF) in {sqlite3.SQLITE_NOTADB, sqlite3.SQLITE_CORRUPT}
 
 
 def _discard_sqlite_temporary(path: Path | None) -> None:

@@ -9,7 +9,7 @@ from typing import TYPE_CHECKING
 from .provider_keys import is_provider_key
 
 if TYPE_CHECKING:
-    from .models import CaptureFailure, RawFetch
+    from .models import Article, CaptureFailure, RawFetch
     from .results import PublicErrorEnvelope
 
 _REASON_CODE = re.compile(r"^[a-z]+(?:_[a-z]+)+$")
@@ -205,3 +205,18 @@ class UnsearchableQueryError(ProviderContractError):
 
 class PersistenceError(NewsclipError):
     """Session or archive state could not be read or committed safely."""
+
+
+class ReadonlyExportError(PersistenceError):
+    """Post-commit readonly snapshot export failed after primary SQLite succeeded."""
+
+    def __init__(
+        self,
+        message: str = "readonly archive snapshot failed",
+        *,
+        operation: str,
+        article: Article | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.operation = operation
+        self.article = article

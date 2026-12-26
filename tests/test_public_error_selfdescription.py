@@ -119,6 +119,24 @@ def test_defense_error_never_publishes_exception_text() -> None:
     assert "PRIVATE_SENTINEL_TEXT" not in str(envelope.public_dict())
 
 
+def test_readonly_export_error_publishes_closed_reason_without_leaking_text() -> None:
+    from newsclip.archive import ReadonlyExportError
+    from newsclip.results import PublicErrorReason
+
+    envelope = _envelope(
+        ReadonlyExportError(
+            "PRIVATE_PATH /secret/readonly.sqlite3", operation="restore"
+        )
+    )
+    assert envelope.category is PublicErrorCategory.PERSISTENCE
+    assert envelope.exit_code == 6
+    assert envelope.reason is PublicErrorReason.READONLY_EXPORT_STALE
+    assert envelope.action is PublicErrorAction.REPAIR_LOCAL_INFRASTRUCTURE
+    assert envelope.retryable is False
+    assert "PRIVATE_PATH" not in str(envelope.public_dict())
+    assert "/secret/readonly.sqlite3" not in str(envelope.public_dict())
+
+
 def test_durable_handoff_reference_is_required_for_pending_renewal():
     error = SessionRequiredError("session required")
     error.recovery_id = "recovery-" + "a" * 32

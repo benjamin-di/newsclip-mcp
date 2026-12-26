@@ -23,6 +23,7 @@ from .errors import (
     PersistenceError,
     ProviderDefenseError,
     ProviderTransportError,
+    ReadonlyExportError,
     SessionRequiredError,
     TransportFailure,
     UnsearchableQueryError,
@@ -93,6 +94,9 @@ class PublicErrorReason(StrEnum):
     PROFILE_IN_USE = "profile_in_use"
     PROFILE_OWNER_UNVERIFIED = "profile_owner_unverified"
     PROFILE_EXIT_UNCONFIRMED = "profile_exit_unconfirmed"
+    #: Primary SQLite archive operation committed, but refreshing the derived
+    #: readonly archive snapshot failed (the derived export is stale).
+    READONLY_EXPORT_STALE = "readonly_export_stale"
 
 
 class PublicErrorCategory(StrEnum):
@@ -280,6 +284,7 @@ def public_error(error: BaseException) -> PublicErrorEnvelope | None:
         PublicErrorReason.PROFILE_IN_USE,
         PublicErrorReason.PROFILE_OWNER_UNVERIFIED,
         PublicErrorReason.PROFILE_EXIT_UNCONFIRMED,
+        PublicErrorReason.READONLY_EXPORT_STALE,
     }:
         action = PublicErrorAction.REPAIR_LOCAL_INFRASTRUCTURE
     if reason in {
@@ -341,6 +346,8 @@ def public_error(error: BaseException) -> PublicErrorEnvelope | None:
 def _public_reason(error: BaseException) -> PublicErrorReason | None:
     """Publish only an exactly recognized reason; never arbitrary text."""
 
+    if isinstance(error, ReadonlyExportError):
+        return PublicErrorReason.READONLY_EXPORT_STALE
     try:
         return PublicErrorReason(str(error))
     except ValueError:

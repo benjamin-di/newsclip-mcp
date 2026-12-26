@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "newsclip"
-version = "2.7.0"
+version = "2.8.0"
 description = "Search news, read full articles with your subscriptions and keep a searchable archive via MCP, CLI or Python"
 keywords = [
   "news",
