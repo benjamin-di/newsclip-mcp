@@ -47,6 +47,8 @@ from ..provider_config import ProviderSpec, load_provider_spec, validate_auth_su
 from ..session_cookies import (
     SessionCookieFormatError,
     SessionCookiesMissing,
+    cookie_name_matches_prefixes,
+    has_provider_session_cookie,
     normalize_browser_cookie_export,
 )
 from ..timing import TimingStep, timing_step
@@ -441,9 +443,8 @@ class WSJAcquisitionAdapter:
                 ) from error
             user_agent = browser.user_agent()
         if not any(
-            cookie.name.lower().startswith(prefix)
+            cookie_name_matches_prefixes(cookie.name, self._session_cookie_prefixes)
             for cookie in cookies
-            for prefix in self._session_cookie_prefixes
         ):
             raise _failure(
                 MintOutcome.UNKNOWN_FLOW,
@@ -546,18 +547,11 @@ class WSJAcquisitionAdapter:
         )
 
     def _has_provider_cookie(self, cookies: Sequence[Mapping[str, object]]) -> bool:
-        return any(
-            (host := str(cookie.get("domain", "")).lower().lstrip("."))
-            and any(
-                host == domain or host.endswith(f".{domain}")
-                for domain in self._cookie_domains
-            )
-            and any(
-                str(cookie.get("name", "")).lower().startswith(prefix)
-                for prefix in self._session_cookie_prefixes
-            )
-            and bool(str(cookie.get("value", "")))
-            for cookie in cookies
+        return has_provider_session_cookie(
+            "wsj",
+            cookies,
+            prefixes=self._session_cookie_prefixes,
+            allowed_domains=self._cookie_domains,
         )
 
     def _now(self) -> datetime:

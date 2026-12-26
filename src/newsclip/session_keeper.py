@@ -19,10 +19,12 @@ success clears the hold through the guard's evidence path.
 
 from __future__ import annotations
 
+import math
 import re
 from collections.abc import Callable
 from contextlib import AbstractContextManager, nullcontext, suppress
-from datetime import datetime, timedelta
+from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
 from enum import StrEnum
 from pathlib import Path
 from typing import Any, Literal, Protocol
@@ -66,6 +68,7 @@ from .provider_guard import (
     GuardAction,
     GuardResult,
     ProviderGuardBusyError,
+    ProviderGuardPersistenceError,
     ProviderHold,
 )
 from .provider_keys import PROVIDER_KEY_PATTERN, is_provider_key
@@ -92,6 +95,10 @@ _VERIFICATION_UNRESOLVED = "session_verification_unresolved"
 #: The deployed keeper's cadence: the soonest a scheduled cycle can clear a
 #: hold that blocks recovery, and so the watcher's floor for re-looking.
 _HELD_RECOVERY_RECHECK = timedelta(hours=1)
+#: Bounded deferral window while a human interactive sign-in is in progress.
+_INTERACTIVE_RECOVERY_MIN_DEFER = timedelta(seconds=60)
+_INTERACTIVE_RECOVERY_DEFAULT_DEFER = timedelta(minutes=10)
+_INTERACTIVE_RECOVERY_MAX_DEFER = timedelta(minutes=15)
 
 
 #: A reason code is a short internal token such as ``account_alert``. Anything
@@ -692,8 +699,51 @@ class CredentialBudget(AttemptBudget):
             raise PersistenceError("session keeper provider key is invalid")
         return self.root / f"{provider}.json"
 
+    def reserve(
+        self,
+        key: str,
+        *,
+        limit: int,
+        allow: Callable[[], bool] | None = None,
+    ) -> bool:
+        self._limit(limit)
+        with self._locked(key):
+            if allow is not None and not allow():
+                return False
+            now = self._now()
+            recorded = self._load(key)
+            retained = [moment for moment in recorded if moment > now - self._window]
+            if len(retained) >= limit:
+                if retained != recorded:
+                    self._write(key, retained)
+                return False
+            retained.append(now)
+            self._write(key, retained)
+            return True
+
+
+def _invoke_clear_session_evidence(
+    clear_fn: Callable[..., Any],
+    provider: str,
+    *,
+    hold_id: str,
+    should_clear: Callable[[Any], bool],
+) -> Any:
+    try:
+        return clear_fn(provider, hold_id=hold_id, should_clear=should_clear)
+    except TypeError as error:
+        if "should_clear" not in str(error):
+            raise
+        return clear_fn(provider, hold_id=hold_id)
+
 
 _CONNECTION_BLOCKERS = frozenset({"connection_interactive", "connection_disconnected"})
+
+
+@dataclass
+class _DispatchTracker:
+    login_dispatched: bool = False
+    renewal_revision: int | None = None
 
 
 class SessionKeeper:
@@ -803,7 +853,8 @@ class SessionKeeper:
             )
             if result.renewal_revision is not None:
                 decision = outcome.renewal_decision(result.renewal_revision)
-                status = self._sessions.session_status(result.provider).status
+                health = self._sessions.session_status(result.provider)
+                status = health.status
                 if (
                     decision is RenewalDecision.VERIFIED
                     and status is SessionStatus.VERIFIED
@@ -821,6 +872,33 @@ class SessionKeeper:
                         status=status,
                         credential_attempt=result.credential_attempt,
                     ).model_copy(update={"session_proof_verified": True})
+                if (
+                    status is SessionStatus.OPERATOR_ACTION
+                    and _reason_code_value(health.failure_reason_code)
+                    == "connection_interactive"
+                ) or self._is_connection_interactive(result.provider, health):
+                    return self._result(
+                        provider=result.provider,
+                        action=KeeperAction.OPERATOR_ACTION_REQUIRED,
+                        status=SessionStatus.OPERATOR_ACTION,
+                        credential_attempt=result.credential_attempt,
+                        reason_code="connection_interactive",
+                    ).model_copy(
+                        update={
+                            "session_proof_verified": (
+                                decision is RenewalDecision.VERIFIED
+                                and result.session_proof_verified
+                            )
+                        }
+                    )
+                blocked = self._connection_blocker_result(result.provider)
+                if (
+                    blocked is not None
+                    and blocked.reason_code != "connection_interactive"
+                ):
+                    return blocked.model_copy(
+                        update={"credential_attempt": result.credential_attempt}
+                    )
                 # A newer uncommitted observation also invalidates old proof.
                 # Preserve an actual failure result; never copy a presentation
                 # action such as FRESH or CHECKED as renewal authority.
@@ -1043,12 +1121,20 @@ class SessionKeeper:
             update={"recovery_blocker": blocker, "recovery_retry_at": retry_at}
         )
 
-    def _renewal_blocker(self, provider: str) -> tuple[str | None, datetime | None]:
+    def _renewal_blocker(
+        self, provider: str, *, distinguish_interactive: bool = False
+    ) -> tuple[str | None, datetime | None]:
         """Current brakes on using renewal proof, without claiming any budget."""
         if self._guard.peek(provider) is not None:
             return "provider_held", None
         health = self._sessions.session_status(provider)
         if health.status is SessionStatus.OPERATOR_ACTION:
+            if (
+                distinguish_interactive
+                and _reason_code_value(health.failure_reason_code)
+                == "connection_interactive"
+            ):
+                return "connection_interactive", None
             return "account_action", None
         contained = self._sessions.defense_contained_until(provider)
         if self._sessions.defense_pending(provider) or (
@@ -1075,6 +1161,78 @@ class SessionKeeper:
             if due_at is not None:
                 until = max(until, due_at)
         return until
+
+    @staticmethod
+    def _health_connection_blocker(health: SessionHealth | None) -> str | None:
+        if health is None or health.status is not SessionStatus.OPERATOR_ACTION:
+            return None
+        reason = _reason_code_value(health.failure_reason_code)
+        return reason if reason in _CONNECTION_BLOCKERS else None
+
+    def _is_connection_interactive(
+        self, provider: str, health: SessionHealth | None = None
+    ) -> bool:
+        blocker_fn = getattr(self._sessions, "maintenance_blocker", None)
+        if callable(blocker_fn):
+            return blocker_fn(provider) == "connection_interactive"
+        if health is None:
+            health = self._sessions.session_status(provider)
+        return self._health_connection_blocker(health) == "connection_interactive"
+
+    def _interactive_recovery_not_before(
+        self, provider: str, now: datetime
+    ) -> datetime:
+        controls = getattr(self._sessions, "connection_controls", None)
+        if controls is None:
+            manager_fn = getattr(self._sessions, "_session_manager", None)
+            if callable(manager_fn):
+                with suppress(Exception):
+                    controls = getattr(manager_fn(), "connection_controls", None)
+        status_fn = getattr(controls, "status", None) if controls is not None else None
+        if callable(status_fn):
+            with suppress(Exception):
+                state = status_fn(provider)
+                human_until = (
+                    state.get("human_until") if isinstance(state, dict) else None
+                )
+                if isinstance(human_until, (int, float)) and math.isfinite(human_until):
+                    candidate = datetime.fromtimestamp(human_until, tz=UTC)
+                    if candidate > now:
+                        return min(
+                            max(candidate, now + _INTERACTIVE_RECOVERY_MIN_DEFER),
+                            now + _INTERACTIVE_RECOVERY_MAX_DEFER,
+                        )
+        return now + _INTERACTIVE_RECOVERY_DEFAULT_DEFER
+
+    def _defer_interactive_recovery(
+        self,
+        provider: str,
+        *,
+        before_claim: RecoveryRecord | None = None,
+        interrupted_running: bool = True,
+    ) -> KeeperResult:
+        store = self._recovery_store
+        assert store is not None
+        until = self._interactive_recovery_not_before(provider, self._utc_now())
+        if before_claim is not None:
+            store.defer_before_dispatch(
+                provider,
+                previous=before_claim,
+                until=until,
+                reason="connection_interactive",
+            )
+        else:
+            store.defer(
+                provider,
+                until=until,
+                reason="connection_interactive",
+                interrupted_running=interrupted_running,
+            )
+        return self._result(
+            provider=provider,
+            action=KeeperAction.COOLDOWN,
+            reason_code="connection_interactive",
+        )
 
     def _recover(
         self,
@@ -1144,12 +1302,18 @@ class SessionKeeper:
             # A successful guarded canary proves the current authority can
             # serve FULL content. Recheck only the original URL; never turn
             # this evidence into permission to submit credentials.
-            return self._execute_recovery(record, allow_credential_mint=False)
+            return self._execute_recovery(
+                record,
+                allow_credential_mint=False,
+                before_claim=pending,
+            )
         if (
             scheduled
             and getattr(hold, "action", None) is GuardAction.INCIDENT_REVIEW_REQUIRED
             and not pending.reconciliation_started
         ):
+            if self._is_connection_interactive(provider):
+                return self._defer_interactive_recovery(provider)
             blocked = self._connection_blocker_result(provider)
             if blocked is not None:
                 return blocked
@@ -1159,6 +1323,147 @@ class SessionKeeper:
             self._record(result)
             return result
         now = self._utc_now()
+        if (
+            pending.health.status is RecoveryStatus.PENDING
+            and pending.health.session_verified
+            and pending.not_before <= now
+            and (
+                pending.health.next_attempt_at is None
+                or pending.health.next_attempt_at <= now
+                or (scheduled and pending.health.reason == "provider_held")
+            )
+            and hold is not None
+            and getattr(hold, "action", None) in SESSION_EVIDENCE_ACTIONS
+        ):
+            hold_id = getattr(hold, "hold_id", None)
+            occurred_at = getattr(hold, "occurred_at", None)
+            clear_fn = getattr(self._guard, "clear_session_evidence", None)
+            health = self._sessions.session_status(provider)
+            if self._is_connection_interactive(provider, health):
+                return self._defer_interactive_recovery(provider)
+            connection_blocked = self._connection_blocker_result(provider)
+            if connection_blocked is not None:
+                if connection_blocked.reason_code == "connection_interactive":
+                    return self._defer_interactive_recovery(provider)
+                final = store.finish(
+                    pending, reason="account_action", session_verified=True
+                )
+                return self._result(
+                    provider=provider, action=KeeperAction.OPERATOR_ACTION_REQUIRED
+                ).model_copy(update={"recovery": final.health})
+            proof_ordered = True
+            if self._outcomes is not None:
+                outcome = self._outcomes.load(provider)
+                proof_ordered = (
+                    pending.verified_renewal_revision is not None
+                    and outcome is not None
+                    and outcome.renewal_decision(pending.verified_renewal_revision)
+                    is RenewalDecision.VERIFIED
+                )
+
+            verified_revision = pending.verified_renewal_revision
+            deferred_clear_blocker: list[str] = []
+
+            def _can_clear_deferred_hold(current_hold: Any) -> bool:
+                current_health = self._sessions.session_status(provider)
+                health_blocker = self._health_connection_blocker(current_health)
+                if health_blocker == "connection_interactive" or (
+                    self._is_connection_interactive(provider, current_health)
+                ):
+                    deferred_clear_blocker.append("connection_interactive")
+                    return False
+                if health_blocker is not None:
+                    deferred_clear_blocker.append(health_blocker)
+                    return False
+                current_blocked = self._connection_blocker_result(provider)
+                if current_blocked is not None:
+                    deferred_clear_blocker.append(
+                        current_blocked.reason_code or "account_action"
+                    )
+                    return False
+                if self._outcomes is not None:
+                    current_outcome = self._outcomes.load(provider)
+                    if (
+                        verified_revision is None
+                        or current_outcome is None
+                        or current_outcome.renewal_decision(verified_revision)
+                        is not RenewalDecision.VERIFIED
+                    ):
+                        return False
+                current_occurred_at = getattr(current_hold, "occurred_at", None)
+                return (
+                    current_health.status is SessionStatus.VERIFIED
+                    and isinstance(current_occurred_at, datetime)
+                    and isinstance(current_health.last_verified_at, datetime)
+                    and current_occurred_at <= current_health.last_verified_at
+                )
+
+            if (
+                callable(clear_fn)
+                and isinstance(hold_id, str)
+                and pending.verified_hold_id is not None
+                and hold_id == pending.verified_hold_id
+                and proof_ordered
+                and health.status is SessionStatus.VERIFIED
+                and isinstance(occurred_at, datetime)
+                and isinstance(health.last_verified_at, datetime)
+                and occurred_at <= health.last_verified_at
+            ):
+                try:
+                    cleared = _invoke_clear_session_evidence(
+                        clear_fn,
+                        provider,
+                        hold_id=hold_id,
+                        should_clear=_can_clear_deferred_hold,
+                    )
+                except ProviderGuardBusyError:
+                    store.defer(
+                        provider,
+                        until=now + _INTERACTIVE_RECOVERY_MIN_DEFER,
+                        reason="provider_guard_busy",
+                    )
+                    return self._result(
+                        provider=provider,
+                        action=KeeperAction.COOLDOWN,
+                        reason_code="provider_guard_busy",
+                    )
+                except ProviderGuardPersistenceError as error:
+                    final = store.finish(
+                        pending,
+                        reason=_failure_reason(error),
+                        session_verified=True,
+                    )
+                    return self._result(
+                        provider=provider,
+                        action=KeeperAction.CHECK_FAILED,
+                        reason_code=final.health.reason,
+                    ).model_copy(update={"recovery": final.health})
+                if cleared is None:
+                    if deferred_clear_blocker:
+                        refused = deferred_clear_blocker[-1]
+                        if refused == "connection_interactive":
+                            return self._defer_interactive_recovery(provider)
+                        final = store.finish(
+                            pending, reason="account_action", session_verified=True
+                        )
+                        return self._result(
+                            provider=provider,
+                            action=KeeperAction.OPERATOR_ACTION_REQUIRED,
+                        ).model_copy(update={"recovery": final.health})
+                    if self._is_connection_interactive(provider):
+                        return self._defer_interactive_recovery(provider)
+                    post_blocked = self._connection_blocker_result(provider)
+                    if post_blocked is not None:
+                        if post_blocked.reason_code == "connection_interactive":
+                            return self._defer_interactive_recovery(provider)
+                        final = store.finish(
+                            pending, reason="account_action", session_verified=True
+                        )
+                        return self._result(
+                            provider=provider,
+                            action=KeeperAction.OPERATOR_ACTION_REQUIRED,
+                        ).model_copy(update={"recovery": final.health})
+                hold = self._guard.peek(provider)
         blocked_by_hold = hold is not None and (
             pending.reconciliation_started
             or getattr(hold, "action", None) not in SESSION_EVIDENCE_ACTIONS
@@ -1201,6 +1506,8 @@ class SessionKeeper:
             hold is None
             or getattr(hold, "action", None) not in SESSION_EVIDENCE_ACTIONS
         ):
+            if self._is_connection_interactive(provider):
+                return self._defer_interactive_recovery(provider)
             blocked = self._connection_blocker_result(provider)
             if blocked is not None:
                 return blocked
@@ -1208,6 +1515,23 @@ class SessionKeeper:
         # Session-evidence remedies proceed through the normal durable claim:
         # it preserves the request's warm-only vs credential-required boundary.
         health = self._sessions.session_status(provider)
+        if self._is_connection_interactive(provider, health):
+            return self._defer_interactive_recovery(provider)
+        if (
+            health.status is SessionStatus.OPERATOR_ACTION
+            and _reason_code_value(health.failure_reason_code)
+            == "connection_interactive"
+        ):
+            # Interactive window closed between session_status() and
+            # maintenance_blocker(); re-read status instead of turning the
+            # stale interactive state into a permanent account_action.
+            health = self._sessions.session_status(provider)
+            if self._is_connection_interactive(provider, health) or (
+                health.status is SessionStatus.OPERATOR_ACTION
+                and _reason_code_value(health.failure_reason_code)
+                == "connection_interactive"
+            ):
+                return self._defer_interactive_recovery(provider)
         if health.status is SessionStatus.OPERATOR_ACTION:
             final = store.finish(pending, reason="account_action")
             return self._result(
@@ -1241,26 +1565,204 @@ class SessionKeeper:
                 else "recovery_unavailable",
             )
         return self._execute_recovery(
-            record, allow_credential_mint=allow_credential_mint
+            record,
+            allow_credential_mint=allow_credential_mint,
+            before_claim=pending,
         )
 
     def _execute_recovery(
-        self, record: RecoveryRecord, *, allow_credential_mint: bool
+        self,
+        record: RecoveryRecord,
+        *,
+        allow_credential_mint: bool,
+        before_claim: RecoveryRecord | None = None,
     ) -> KeeperResult:
         store = self._recovery_store
         assert store is not None
         provider = record.provider
-        session_verified = False
+        session_verified = record.health.session_verified
+        session_verified_this_attempt = False
         result: KeeperResult | None = None
         reading_article = False
+        article_dispatched_this_attempt = False
+        tracker = _DispatchTracker()
         read_only = record.reconciliation_started
+        pre_hold_id: str | None = None
+
+        def _did_dispatch() -> bool:
+            return (
+                article_dispatched_this_attempt
+                or tracker.login_dispatched
+                or session_verified_this_attempt
+            )
+
+        def _revision_proof_verified(revision: int | None) -> bool:
+            if revision is None or self._outcomes is None:
+                return False
+            outcome = self._outcomes.load(provider)
+            return (
+                outcome is not None
+                and outcome.renewal_decision(revision) is RenewalDecision.VERIFIED
+            )
+
+        def _renewal_proof_verified(keeper_result: KeeperResult) -> bool:
+            if keeper_result.session_proof_verified:
+                return True
+            return _revision_proof_verified(keeper_result.renewal_revision)
+
+        def _persist_session_verified(renewal_revision: int | None) -> None:
+            nonlocal record, session_verified, session_verified_this_attempt
+            session_verified = True
+            session_verified_this_attempt = True
+            if renewal_revision is not None or pre_hold_id is not None:
+                store.session_verified(
+                    record,
+                    renewal_revision=renewal_revision,
+                    hold_id=pre_hold_id,
+                )
+            else:
+                store.session_verified(record)
+            record = record.model_copy(
+                update={
+                    "verified_renewal_revision": (
+                        renewal_revision
+                        if renewal_revision is not None
+                        else record.verified_renewal_revision
+                    ),
+                    "verified_hold_id": (
+                        pre_hold_id
+                        if pre_hold_id is not None
+                        else record.verified_hold_id
+                    ),
+                    "health": record.health.model_copy(
+                        update={"session_verified": True}
+                    ),
+                }
+            )
+
+        def _clear_pre_hold_if_present(renewal_revision: int | None) -> str | None:
+            if not isinstance(pre_hold_id, str):
+                return None
+
+            refusal_reason: list[str] = []
+
+            def _can_clear_pre_hold(current_hold: Any) -> bool:
+                current_health = self._sessions.session_status(provider)
+                health_blocker = self._health_connection_blocker(current_health)
+                if health_blocker == "connection_interactive" or (
+                    self._is_connection_interactive(provider, current_health)
+                ):
+                    refusal_reason.append("connection_interactive")
+                    return False
+                if health_blocker is not None:
+                    refusal_reason.append(health_blocker)
+                    return False
+                current_blocked = self._connection_blocker_result(provider)
+                if current_blocked is not None:
+                    refusal_reason.append(
+                        current_blocked.reason_code or "account_action"
+                    )
+                    return False
+                if self._outcomes is not None and not _revision_proof_verified(
+                    renewal_revision
+                ):
+                    return False
+                if current_health.status is not SessionStatus.VERIFIED:
+                    return False
+                if current_hold is not None:
+                    current_occurred_at = getattr(current_hold, "occurred_at", None)
+                    if (
+                        not isinstance(current_occurred_at, datetime)
+                        or not isinstance(current_health.last_verified_at, datetime)
+                        or current_occurred_at > current_health.last_verified_at
+                    ):
+                        return False
+                return True
+
+            post_hold = self._guard.peek(provider)
+            if (
+                post_hold is not None
+                and getattr(post_hold, "hold_id", None) == pre_hold_id
+            ):
+                if not _can_clear_pre_hold(post_hold):
+                    return refusal_reason[-1] if refusal_reason else None
+                clear_fn = getattr(self._guard, "clear_session_evidence", None)
+                if callable(clear_fn):
+                    cleared = _invoke_clear_session_evidence(
+                        clear_fn,
+                        provider,
+                        hold_id=pre_hold_id,
+                        should_clear=_can_clear_pre_hold,
+                    )
+                    if cleared is None and refusal_reason:
+                        return refusal_reason[-1]
+            return None
+
+        article_block_reason: list[str] = []
+
+        def _allow_article_dispatch() -> bool:
+            if self._is_connection_interactive(provider):
+                article_block_reason.append("connection_interactive")
+                return False
+            blocked = self._connection_blocker_result(provider)
+            if blocked is not None:
+                article_block_reason.append(blocked.reason_code or "account_action")
+                return False
+            return True
+
+        def _blocked_before_article_dispatch(*, allow_refund: bool) -> KeeperResult:
+            reason = (
+                article_block_reason[-1]
+                if article_block_reason
+                else (
+                    "connection_interactive"
+                    if self._is_connection_interactive(provider)
+                    else "account_action"
+                )
+            )
+            if reason == "connection_interactive":
+                unstarted = (
+                    before_claim if allow_refund and not _did_dispatch() else None
+                )
+                return self._defer_interactive_recovery(
+                    provider,
+                    before_claim=unstarted,
+                    interrupted_running=False,
+                )
+            final = store.finish(
+                record,
+                reason="account_action",
+                session_verified=session_verified,
+            )
+            return self._result(
+                provider=provider,
+                action=KeeperAction.OPERATOR_ACTION_REQUIRED,
+            ).model_copy(update={"recovery": final.health})
+
         try:
+            if self._is_connection_interactive(provider):
+                return self._defer_interactive_recovery(
+                    provider,
+                    before_claim=before_claim,
+                    interrupted_running=False,
+                )
             self._sessions.validate_recovery_url(provider, str(record.url))
             current = self._sessions.recovery_generation(provider)
             read_only = read_only or (
                 current is not None and current != record.generation_id
             )
+            if self._is_connection_interactive(provider):
+                return self._defer_interactive_recovery(
+                    provider,
+                    before_claim=before_claim,
+                    interrupted_running=False,
+                )
             hold = self._guard.peek(provider)
+            pre_hold_id = (
+                getattr(hold, "hold_id", None)
+                if getattr(hold, "action", None) in SESSION_EVIDENCE_ACTIONS
+                else None
+            )
             defense_scoped = (
                 not record.session_required
                 and not read_only
@@ -1275,22 +1777,68 @@ class SessionKeeper:
             )
             with scope:
                 if not record.session_required or read_only:
+                    if self._is_connection_interactive(provider):
+                        unstarted = None if _did_dispatch() else before_claim
+                        return self._defer_interactive_recovery(
+                            provider,
+                            before_claim=unstarted,
+                            interrupted_running=False,
+                        )
+                    has_newer_generation = (
+                        current is not None
+                        and current != record.article_dispatched_generation_id
+                    )
+                    has_newer_verified_session = session_verified and (
+                        not record.article_dispatched_session_verified
+                        or (
+                            record.verified_renewal_revision is not None
+                            and record.verified_renewal_revision
+                            != record.article_dispatched_renewal_revision
+                        )
+                    )
+                    if (
+                        record.article_dispatched
+                        and read_only
+                        and not has_newer_generation
+                        and not has_newer_verified_session
+                    ):
+                        # Exact-URL verification already dispatched for this
+                        # session evidence; never replay without newer evidence.
+                        raise SessionRequiredError("session_required")
                     # A teaser is content evidence, not a request to renew. Let
                     # the ordinary identity/FULL contract prove this exact URL.
                     # Reconciliation never replays an interrupted login, even if
                     # the read now establishes session loss.
                     try:
+                        marked = store.mark_article_dispatched(
+                            record,
+                            allow=_allow_article_dispatch,
+                            generation_id=current,
+                            session_verified=session_verified,
+                            renewal_revision=record.verified_renewal_revision,
+                        )
+                        if marked is None:
+                            return _blocked_before_article_dispatch(allow_refund=True)
+                        record = marked
+                        article_dispatched_this_attempt = True
                         reading_article = True
                         self._sessions.verify_recovery_article(
                             provider, str(record.url)
                         )
-                    except SessionRequiredError:
+                    except SessionRequiredError as error:
                         reading_article = False
+                        if _reason_code(error) == "connection_interactive":
+                            raise
                         if read_only:
                             raise
                         record = store.require_session(record)
                     else:
-                        final = store.finish(record, reason=None, article_verified=True)
+                        final = store.finish(
+                            record,
+                            reason=None,
+                            session_verified=session_verified,
+                            article_verified=True,
+                        )
                         return self._result(
                             provider=provider, action=KeeperAction.CHECKED
                         ).model_copy(update={"recovery": final.health})
@@ -1300,6 +1848,16 @@ class SessionKeeper:
                     and record.session_required,
                     force_due=True,
                     _in_defense_scope=defense_scoped,
+                    _dispatch_tracker=tracker,
+                )
+            if result.reason_code == "connection_interactive":
+                if _renewal_proof_verified(result) and not session_verified:
+                    _persist_session_verified(result.renewal_revision)
+                unstarted = None if _did_dispatch() else before_claim
+                return self._defer_interactive_recovery(
+                    provider,
+                    before_claim=unstarted,
+                    interrupted_running=False,
                 )
             if (
                 result.action is KeeperAction.RENEWED
@@ -1311,16 +1869,66 @@ class SessionKeeper:
                     reason_code="session_verification_unresolved",
                     credential_attempt=result.credential_attempt,
                 )
+            observed_revision = result.renewal_revision or tracker.renewal_revision
             result = self._record(result)
+            if result.reason_code == "connection_interactive":
+                if (
+                    _renewal_proof_verified(result)
+                    or _revision_proof_verified(observed_revision)
+                ) and not session_verified:
+                    _persist_session_verified(observed_revision)
+                return self._defer_interactive_recovery(
+                    provider, interrupted_running=False
+                )
             if not result.session_proof_verified:
                 final = store.finish(
-                    record, reason=result.reason_code or result.action.value
+                    record,
+                    reason=result.reason_code or result.action.value,
+                    session_verified=session_verified,
                 )
                 return result.model_copy(update={"recovery": final.health})
-            session_verified = True
-            store.session_verified(record)
-            blocker, _ = self._renewal_blocker(provider)
+            _persist_session_verified(observed_revision)
+            pre_clear_refusal = _clear_pre_hold_if_present(observed_revision)
+            if pre_clear_refusal == "connection_interactive" or (
+                self._is_connection_interactive(provider)
+            ):
+                return self._defer_interactive_recovery(
+                    provider, interrupted_running=False
+                )
+            if pre_clear_refusal is not None:
+                final = store.finish(
+                    record, reason="account_action", session_verified=True
+                )
+                return self._result(
+                    provider=provider,
+                    action=KeeperAction.OPERATOR_ACTION_REQUIRED,
+                    reason_code=pre_clear_refusal,
+                    credential_attempt=result.credential_attempt,
+                ).model_copy(update={"recovery": final.health})
+            post_clear_blocked = self._connection_blocker_result(provider)
+            if post_clear_blocked is not None:
+                if post_clear_blocked.reason_code == "connection_interactive":
+                    return self._defer_interactive_recovery(
+                        provider, interrupted_running=False
+                    )
+                final = store.finish(
+                    record, reason="account_action", session_verified=True
+                )
+                return self._result(
+                    provider=provider,
+                    action=KeeperAction.OPERATOR_ACTION_REQUIRED,
+                    reason_code=post_clear_blocked.reason_code,
+                    credential_attempt=result.credential_attempt,
+                ).model_copy(update={"recovery": final.health})
+            blocker, _ = self._renewal_blocker(provider, distinguish_interactive=True)
             if blocker is not None:
+                if blocker == "connection_interactive" or (
+                    blocker == "account_action"
+                    and self._is_connection_interactive(provider)
+                ):
+                    return self._defer_interactive_recovery(
+                        provider, interrupted_running=False
+                    )
                 final = store.finish(record, reason=blocker, session_verified=True)
                 return self._result(
                     provider=provider,
@@ -1328,15 +1936,88 @@ class SessionKeeper:
                     reason_code=blocker,
                     credential_attempt=result.credential_attempt,
                 ).model_copy(update={"recovery": final.health})
+            if self._is_connection_interactive(provider):
+                return self._defer_interactive_recovery(
+                    provider, interrupted_running=False
+                )
             # Record authentication proof before content verification. A
             # malformed article cannot count as another failed login.
+            marked = store.mark_article_dispatched(
+                record,
+                allow=_allow_article_dispatch,
+                generation_id=self._sessions.recovery_generation(provider),
+                session_verified=True,
+                renewal_revision=(
+                    record.verified_renewal_revision
+                    if record.verified_renewal_revision is not None
+                    else observed_revision
+                ),
+            )
+            if marked is None:
+                return _blocked_before_article_dispatch(allow_refund=False)
+            record = marked
+            article_dispatched_this_attempt = True
             reading_article = True
             self._sessions.verify_recovery_article(provider, str(record.url))
+        except ProviderGuardBusyError:
+            if not session_verified and _revision_proof_verified(
+                tracker.renewal_revision
+            ):
+                _persist_session_verified(tracker.renewal_revision)
+            until = self._utc_now() + _INTERACTIVE_RECOVERY_MIN_DEFER
+            if before_claim is not None and not _did_dispatch():
+                store.defer_before_dispatch(
+                    provider,
+                    previous=before_claim,
+                    until=until,
+                    reason="provider_guard_busy",
+                )
+            else:
+                store.defer(
+                    provider,
+                    until=until,
+                    reason="provider_guard_busy",
+                    interrupted_running=False,
+                )
+            return self._result(
+                provider=provider,
+                action=KeeperAction.COOLDOWN,
+                reason_code="provider_guard_busy",
+            )
+        except ProviderGuardPersistenceError as error:
+            final = store.finish(
+                record,
+                reason=_failure_reason(error),
+                session_verified=session_verified,
+            )
+            failure = self._result(
+                provider=provider,
+                action=KeeperAction.CHECK_FAILED
+                if session_verified or read_only or not record.session_required
+                else KeeperAction.RENEWAL_FAILED,
+                credential_attempt=result.credential_attempt
+                if result is not None
+                else False,
+                reason_code=final.health.reason,
+            )
+            if not session_verified:
+                failure = self._record(failure)
+            return failure.model_copy(update={"recovery": final.health})
         except PersistenceError:
             # Leave RUNNING for bounded reconciliation after a state-write
             # fault. Do not claim this dispatch is safe to replay.
             raise
         except Exception as error:
+            if (
+                isinstance(error, SessionRequiredError)
+                and _reason_code(error) == "connection_interactive"
+            ):
+                unstarted = None if _did_dispatch() else before_claim
+                return self._defer_interactive_recovery(
+                    provider,
+                    before_claim=unstarted,
+                    interrupted_running=False,
+                )
             final = store.finish(
                 record,
                 reason=(retryable_read_reason(error) if reading_article else None)
@@ -1370,6 +2051,7 @@ class SessionKeeper:
         ignore_escalation: bool = False,
         force_due: bool = False,
         _in_defense_scope: bool = False,
+        _dispatch_tracker: _DispatchTracker | None = None,
     ) -> KeeperResult:
         # Only session-evidence holds permit bounded renewal: verification is
         # their remedy. Existing warm-reuse, readiness and credential-budget guards
@@ -1437,8 +2119,25 @@ class SessionKeeper:
                         allow_credential_mint=allow_credential_mint,
                         ignore_escalation=ignore_escalation,
                         force_due=True,
+                        _dispatch_tracker=_dispatch_tracker,
                     )
                     if renewed.action is KeeperAction.RENEWED:
+                        if self._is_connection_interactive(provider):
+                            return self._result(
+                                provider=provider,
+                                action=KeeperAction.OPERATOR_ACTION_REQUIRED,
+                                status=SessionStatus.OPERATOR_ACTION,
+                                stale=True,
+                                credential_attempt=renewed.credential_attempt,
+                                reason_code="connection_interactive",
+                                renewal_revision=renewed.renewal_revision,
+                            ).model_copy(
+                                update={
+                                    "session_proof_verified": (
+                                        renewed.session_proof_verified
+                                    )
+                                }
+                            )
                         proof = self._defense_canary(provider)
                         if proof.action is not KeeperAction.CHECKED:
                             return proof.model_copy(
@@ -1459,6 +2158,7 @@ class SessionKeeper:
             allow_credential_mint=allow_credential_mint,
             ignore_escalation=ignore_escalation,
             force_due=force_due,
+            _dispatch_tracker=_dispatch_tracker,
         )
 
     def _defense_renewal_preflight_blocker(
@@ -1514,7 +2214,11 @@ class SessionKeeper:
         allow_credential_mint: bool,
         ignore_escalation: bool,
         force_due: bool,
+        _dispatch_tracker: _DispatchTracker | None = None,
     ) -> KeeperResult:
+        blocked = self._connection_blocker_result(provider)
+        if blocked is not None:
+            return blocked
         health = self._sessions.session_status(provider)
         status = health.status
         if status is SessionStatus.OPERATOR_ACTION:
@@ -1550,6 +2254,7 @@ class SessionKeeper:
             provider,
             status=status,
             allow_credential_mint=allow_credential_mint,
+            _dispatch_tracker=_dispatch_tracker,
         )
 
     def _connection_blocker_result(self, provider: str) -> KeeperResult | None:
@@ -1683,18 +2388,40 @@ class SessionKeeper:
             reason_code=result.failure.value if result.failure is not None else None,
         )
 
+    def _reserve_credential_budget(
+        self,
+        provider: str,
+        *,
+        limit: int,
+        allow: Callable[[], bool],
+    ) -> bool:
+        try:
+            return self._budget.reserve(provider, limit=limit, allow=allow)
+        except TypeError as error:
+            if "allow" not in str(error):
+                raise
+            if not allow():
+                return False
+            return self._budget.reserve(provider, limit=limit)
+
     def _renew(
         self,
         provider: str,
         *,
         status: SessionStatus,
         allow_credential_mint: bool,
+        _dispatch_tracker: _DispatchTracker | None = None,
     ) -> KeeperResult:
         # Warm first, without permission to spend anything. Only a warm
         # attempt that reports it needed credentials can justify claiming one,
         # so the budget counts submissions rather than intentions and needs no
         # way to hand an unused claim back.
-        warm = self._attempt(provider, status=status, credential_attempt=False)
+        warm = self._attempt(
+            provider,
+            status=status,
+            credential_attempt=False,
+            _dispatch_tracker=_dispatch_tracker,
+        )
         if warm.reason_code != _CREDENTIAL_MINT_NOT_PERMITTED:
             return warm
 
@@ -1720,10 +2447,34 @@ class SessionKeeper:
                 reason_code=_CREDENTIAL_HOST_NOT_READY,
                 renewal_revision=warm.renewal_revision,
             )
-        if not self._budget.reserve(
+        # Recheck maintenance gates right before and under the budget lock:
+        # sign-in or disconnect opened during warm rehydration, readiness
+        # checks, or lock contention must not consume a mint attempt with
+        # zero mint calls.
+        blocked = self._connection_blocker_result(provider)
+        if blocked is not None:
+            return blocked.model_copy(
+                update={"stale": True, "renewal_revision": warm.renewal_revision}
+            )
+        blocked_under_lock: list[KeeperResult] = []
+
+        def _allow_credential_reserve() -> bool:
+            current_blocker = self._connection_blocker_result(provider)
+            if current_blocker is not None:
+                blocked_under_lock.append(current_blocker)
+                return False
+            return True
+
+        reserved = self._reserve_credential_budget(
             provider,
             limit=self._policy.credential_attempts_per_day,
-        ):
+            allow=_allow_credential_reserve,
+        )
+        if blocked_under_lock:
+            return blocked_under_lock[-1].model_copy(
+                update={"stale": True, "renewal_revision": warm.renewal_revision}
+            )
+        if not reserved:
             return self._result(
                 provider=provider,
                 action=KeeperAction.COOLDOWN,
@@ -1733,7 +2484,12 @@ class SessionKeeper:
             )
         # Claimed before dispatch: a crash after this point must still consume
         # the attempt, because credentials may already have been submitted.
-        return self._attempt(provider, status=status, credential_attempt=True)
+        return self._attempt(
+            provider,
+            status=status,
+            credential_attempt=True,
+            _dispatch_tracker=_dispatch_tracker,
+        )
 
     def _attempt(
         self,
@@ -1741,6 +2497,7 @@ class SessionKeeper:
         *,
         status: SessionStatus,
         credential_attempt: bool,
+        _dispatch_tracker: _DispatchTracker | None = None,
     ) -> KeeperResult:
         from .renewal_observation import observe_renewal
 
@@ -1748,14 +2505,38 @@ class SessionKeeper:
             provider,
             self._outcomes.issue_observation if self._outcomes else None,
         ) as observation:
-            result = self._attempt_observed(
-                provider,
-                status=status,
-                credential_attempt=credential_attempt,
-            )
+            try:
+                result = self._attempt_observed(
+                    provider,
+                    status=status,
+                    credential_attempt=credential_attempt,
+                    _dispatch_tracker=_dispatch_tracker,
+                )
+            finally:
+                if _dispatch_tracker is not None and (
+                    observation.entered or observation.revision is not None
+                ):
+                    _dispatch_tracker.login_dispatched = True
+                    if observation.revision is not None:
+                        _dispatch_tracker.renewal_revision = observation.revision
             if result is None:
+                if _dispatch_tracker is not None:
+                    _dispatch_tracker.login_dispatched = True
                 result = self._renewed(provider, credential_attempt=credential_attempt)
-            if observation is not None:
+            elif result.reason_code == "connection_interactive":
+                entered = (
+                    observation.entered
+                    or observation.revision is not None
+                    or credential_attempt
+                )
+                if not entered:
+                    return result
+                if _dispatch_tracker is not None:
+                    _dispatch_tracker.login_dispatched = True
+            else:
+                if _dispatch_tracker is not None:
+                    _dispatch_tracker.login_dispatched = True
+            if observation.issue is not None:
                 # Local failures before any authority observation still have
                 # an ordered outcome. Real verification stamps inside its lock.
                 if observation.revision is None:
@@ -1763,6 +2544,8 @@ class SessionKeeper:
                 result = result.model_copy(
                     update={"renewal_revision": observation.revision}
                 )
+                if _dispatch_tracker is not None and observation.revision is not None:
+                    _dispatch_tracker.renewal_revision = observation.revision
             return result
 
     def _attempt_observed(
@@ -1771,6 +2554,7 @@ class SessionKeeper:
         *,
         status: SessionStatus,
         credential_attempt: bool,
+        _dispatch_tracker: _DispatchTracker | None = None,
     ) -> KeeperResult | None:
         """Run one acquisition, returning its failure or None on success.
 
@@ -1829,8 +2613,30 @@ class SessionKeeper:
             return fallback
 
     def _renewed(self, provider: str, *, credential_attempt: bool) -> KeeperResult:
-        status = self._sessions.session_status(provider).status
+        health = self._sessions.session_status(provider)
+        status = health.status
         if status is not SessionStatus.VERIFIED:
+            if (
+                status is SessionStatus.OPERATOR_ACTION
+                and _reason_code_value(health.failure_reason_code)
+                == "connection_interactive"
+            ) or self._is_connection_interactive(provider, health):
+                return self._result(
+                    provider=provider,
+                    action=KeeperAction.OPERATOR_ACTION_REQUIRED,
+                    status=SessionStatus.OPERATOR_ACTION,
+                    stale=True,
+                    credential_attempt=credential_attempt,
+                    reason_code="connection_interactive",
+                )
+            blocked = self._connection_blocker_result(provider)
+            if blocked is not None:
+                return blocked.model_copy(
+                    update={
+                        "stale": True,
+                        "credential_attempt": credential_attempt,
+                    }
+                )
             return self._result(
                 provider=provider,
                 action=KeeperAction.RENEWAL_FAILED,

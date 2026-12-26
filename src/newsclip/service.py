@@ -2,25 +2,29 @@
 
 from __future__ import annotations
 
+import atexit
 import hashlib
+import logging
 import threading
 import time
+import weakref
 from collections import deque
 from collections.abc import Callable, Iterator, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor, wait
-from contextlib import AbstractContextManager, contextmanager, nullcontext
+from contextlib import AbstractContextManager, contextmanager, nullcontext, suppress
 from contextvars import copy_context
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from functools import partial
 from pathlib import Path
-from typing import TYPE_CHECKING, Literal, NoReturn, cast
+from typing import TYPE_CHECKING, Literal, NoReturn, Self, cast
 from urllib.parse import urlsplit, urlunsplit
 from uuid import UUID
 
 from curl_cffi.requests import BrowserTypeLiteral
 
 if TYPE_CHECKING:
+    from .browser_runtime.events import RuntimeTrace
     from .subscription_routing import SubscriptionRouting
 
 from .acquisition import (
@@ -32,6 +36,7 @@ from .acquisition import (
     session_wide_verdict,
     verification_verdict,
 )
+from .archive import ReadonlyExportError
 from .articles import build_article
 from .browser_readiness import BrowserSemanticSnapshot
 from .browser_retrieval import (
@@ -81,7 +86,7 @@ from .incidents import (
     IncidentStore,
     SearchFailureKind,
 )
-from .keeper_outcomes import KeeperOutcomeStore, enrich_session_health
+from .keeper_outcomes import KeeperOutcomeStore, RenewalDecision, enrich_session_health
 from .models import (
     HTTP_IMPERSONATION_PROFILES,
     AccessState,
@@ -154,6 +159,41 @@ _SEARCH_FAILURES = (
     ProviderTransportError,
     PersistenceError,
 )
+
+
+_FEDERATED_SEARCH_MAX_WORKERS = 16
+_FEDERATED_SEARCH_EXECUTOR_LOCK = threading.Lock()
+_FEDERATED_SEARCH_EXECUTOR: ThreadPoolExecutor | None = None
+_LOGGER = logging.getLogger(__name__)
+
+
+def _federated_search_executor() -> ThreadPoolExecutor:
+    """Return the shared process-wide bounded pool for federated search pages."""
+
+    global _FEDERATED_SEARCH_EXECUTOR
+    executor = _FEDERATED_SEARCH_EXECUTOR
+    if executor is None:
+        with _FEDERATED_SEARCH_EXECUTOR_LOCK:
+            executor = _FEDERATED_SEARCH_EXECUTOR
+            if executor is None:
+                executor = ThreadPoolExecutor(
+                    max_workers=_FEDERATED_SEARCH_MAX_WORKERS,
+                    thread_name_prefix="newsclip-search",
+                )
+                _FEDERATED_SEARCH_EXECUTOR = executor
+    return executor
+
+
+def _shutdown_federated_search_executor() -> None:
+    global _FEDERATED_SEARCH_EXECUTOR
+    with _FEDERATED_SEARCH_EXECUTOR_LOCK:
+        executor = _FEDERATED_SEARCH_EXECUTOR
+        _FEDERATED_SEARCH_EXECUTOR = None
+    if executor is not None:
+        executor.shutdown(wait=False, cancel_futures=True)
+
+
+atexit.register(_shutdown_federated_search_executor)
 
 
 class _ObservedHttpClient:
@@ -298,7 +338,7 @@ class NewsclipService:
         recovery_store: RecoveryStore | None = None,
         defense: DefenseState | None = None,
         session_evidence_target: Callable[[str], str | None] | None = None,
-        on_session_verified: Callable[[str, str], None] | None = None,
+        on_session_verified: Callable[..., None] | None = None,
         on_challenge_escalation_served: (
             Callable[[str, str | None], None] | None
         ) = None,
@@ -308,6 +348,7 @@ class NewsclipService:
         ) = None,
         export_root: Path | None = None,
         auto_archive_get: bool = False,
+        runtime_trace: RuntimeTrace | None = None,
     ) -> None:
         self._subscription_routing: SubscriptionRouting | None = None
         self._registry = registry
@@ -317,6 +358,7 @@ class NewsclipService:
         self._archive = archive
         self._export_root = export_root
         self._auto_archive_get = auto_archive_get
+        self._runtime_trace = runtime_trace
         self._browser_retriever = browser_retriever
         self._verification_client_factory = verification_client_factory
         self._provider_check_verification_client_factory = (
@@ -336,6 +378,8 @@ class NewsclipService:
         self._recovery_store = recovery_store
         self._defense = defense
         self._search_refusals = _SearchRefusals()
+        self._pagers_lock = threading.Lock()
+        self._active_pagers: weakref.WeakSet[FederatedSearchPager] = weakref.WeakSet()
         # Fired after every positive live session verification (mint, cookie
         # promotion, checkpoint) so session-evidence holds can clear on the
         # evidence itself (ARCHITECTURE, "Session upkeep"). Injected as a callback to
@@ -360,14 +404,61 @@ class NewsclipService:
         self._session_proofs = SessionProofMemory()
         self._closed = False
 
+    def _can_clear_session_evidence_hold(
+        self,
+        provider_key: str,
+        *,
+        revision: int | None,
+        current_hold: object | None,
+    ) -> bool:
+        if self.maintenance_blocker(provider_key) is not None:
+            return False
+        if self._keeper_outcomes is not None and revision is not None:
+            outcome = self._keeper_outcomes.load(provider_key)
+            if (
+                outcome is None
+                or outcome.renewal_decision(revision) is not RenewalDecision.VERIFIED
+            ):
+                return False
+        if self._sessions is not None:
+            health = self._sessions.status(provider_key)
+            if health.status is not SessionStatus.VERIFIED:
+                return False
+            if current_hold is not None:
+                occurred_at = getattr(current_hold, "occurred_at", None)
+                if (
+                    not isinstance(occurred_at, datetime)
+                    or not isinstance(health.last_verified_at, datetime)
+                    or occurred_at > health.last_verified_at
+                ):
+                    return False
+        return True
+
     def _session_evidence_verified(
         self, provider_key: str, *, hold_id: str | None = None
     ) -> None:
+        revision = current_revision(provider_key)
         if self._keeper_outcomes is not None and not self._keeper_outcomes.verified(
-            provider_key, revision=current_revision(provider_key)
+            provider_key, revision=revision
         ):
             return
-        if self._on_session_verified is not None and hold_id is not None:
+        if self._on_session_verified is None or hold_id is None:
+            return
+
+        def _should_clear(current_hold: object) -> bool:
+            return self._can_clear_session_evidence_hold(
+                provider_key,
+                revision=revision,
+                current_hold=current_hold,
+            )
+
+        if self.maintenance_blocker(provider_key) is not None:
+            return
+        try:
+            self._on_session_verified(provider_key, hold_id, should_clear=_should_clear)
+        except TypeError as error:
+            if "should_clear" not in str(error):
+                raise
             self._on_session_verified(provider_key, hold_id)
 
     def _verification_hold(self, provider_key: str) -> str | None:
@@ -519,19 +610,42 @@ class NewsclipService:
         if self._defense is not None:
             self._defense.clear(provider_key)
 
+    def _register_pager(self, pager: FederatedSearchPager) -> None:
+        with self._pagers_lock:
+            if self._closed:
+                pager.close()
+                return
+            self._active_pagers.add(pager)
+
+    def __enter__(self) -> Self:
+        return self
+
+    def __exit__(self, *args: object) -> None:
+        self.close()
+
     def close(self) -> None:
-        """Close process-owned transports; safe to call more than once."""
+        """Close process-owned transports and traces; safe to call more than once."""
 
         if self._closed:
             return
         self._closed = True
+        with self._pagers_lock:
+            pagers = tuple(self._active_pagers)
+            self._active_pagers.clear()
+        for pager in pagers:
+            pager.close()
         try:
             if self._browser_retriever is not None:
                 self._browser_retriever.close()
         finally:
-            close_http = getattr(self._http, "close", None)
-            if callable(close_http):
-                close_http()
+            try:
+                close_http = getattr(self._http, "close", None)
+                if callable(close_http):
+                    close_http()
+            finally:
+                if self._runtime_trace is not None:
+                    with suppress(OSError):
+                        self._runtime_trace.close()
 
     @property
     def archive_path(self) -> Path:
@@ -616,7 +730,11 @@ class NewsclipService:
                 raise
             set_timing_acquisition_mode(acquired.evidence.mode)
             health = manager.status(provider_key)
-            if health.status is SessionStatus.VERIFIED:
+            if health.status is SessionStatus.VERIFIED or (
+                acquired.evidence.session_proof_observed
+                and health.status is SessionStatus.OPERATOR_ACTION
+                and health.failure_reason_code == "connection_interactive"
+            ):
                 self._session_evidence_verified(provider_key, hold_id=hold_id)
             return LoginResult(
                 health=health,
@@ -842,7 +960,10 @@ class NewsclipService:
             provider_keys=provider_keys,
             acquire_session=acquire_session,
         )
-        return pager.next_batch(resolved_filters.limit)
+        try:
+            return pager.next_batch(resolved_filters.limit)
+        finally:
+            pager.close()
 
     def search_pager(
         self,
@@ -1771,9 +1892,16 @@ class NewsclipService:
             self._recovery_article_verified(provider.key, url, fetch.retrieved_at)
             if self._auto_archive_get and self._archive is not None:
                 with timing_step(TimingStep.ARCHIVE, provider=provider.key):
-                    self._archive.save(
-                        provider.key, article, fetch, assessment, extraction
-                    )
+                    try:
+                        self._archive.save(
+                            provider.key, article, fetch, assessment, extraction
+                        )
+                    except ReadonlyExportError:
+                        _LOGGER.warning(
+                            "readonly archive snapshot refresh failed after "
+                            "auto-archive commit provider=%s",
+                            provider.key,
+                        )
         return article
 
     def probe_transport(
@@ -2865,6 +2993,27 @@ class FederatedSearchPager:
         )
         self._pending_band: deque[SearchResult] = deque()
         self._emitted_urls: set[str] = set()
+        self._closed = threading.Event()
+        self._in_flight_lock = threading.Lock()
+        registered_ids: set[int] = set()
+        for owner in (self._service, *self._readers.values()):
+            if id(owner) in registered_ids:
+                continue
+            registered_ids.add(id(owner))
+            register = getattr(owner, "_register_pager", None)
+            if callable(register):
+                register(self)
+
+    def close(self) -> None:
+        """Cancel queued provider page fetches owned by this pager."""
+
+        self._closed.set()
+        with self._in_flight_lock:
+            for state in self._states:
+                in_flight = state.in_flight
+                if in_flight is not None:
+                    in_flight[1].cancel()
+                    state.in_flight = None
 
     def next_batch(self, size: int) -> SearchResponse:
         for validate in self._validations:
@@ -2965,9 +3114,22 @@ class FederatedSearchPager:
             next_url: str | None,
             metadata_fetch_budget: int | None,
         ) -> tuple[ProviderSearchPage | None, NewsclipError | None]:
+            reader = self._readers[state.provider.key]
+            if (
+                self._closed.is_set()
+                or getattr(self._service, "_closed", False)
+                or getattr(reader, "_closed", False)
+            ):
+                return (
+                    None,
+                    ProviderTransportError(
+                        f"{state.provider.key} search cancelled after close",
+                        category=TransportFailure.TIMEOUT,
+                    ),
+                )
             try:
                 return (
-                    self._readers[state.provider.key]._search_provider_page(
+                    reader._search_provider_page(
                         state.provider,
                         self._query,
                         self._filters,
@@ -2983,18 +3145,24 @@ class FederatedSearchPager:
             str, Future[tuple[ProviderSearchPage | None, NewsclipError | None]]
         ] = {}
         to_submit: list[_ProviderPagerState] = []
-        for state in states:
-            if state.in_flight is not None and state.in_flight[0] == state.next_url:
-                futures[state.provider.key] = state.in_flight[1]
-            else:
-                to_submit.append(state)
+        with self._in_flight_lock:
+            for state in states:
+                if state.in_flight is not None and state.in_flight[0] == state.next_url:
+                    futures[state.provider.key] = state.in_flight[1]
+                else:
+                    to_submit.append(state)
 
-        # Not a context manager: leaving one joins every worker, which is
-        # exactly the wait the deadline exists to bound.
-        executor = ThreadPoolExecutor(max_workers=len(to_submit)) if to_submit else None
-        try:
-            if executor is not None:
+            # Submit onto the shared process-wide bounded pool instead of spawning
+            # an ad-hoc executor per batch, and never join timed-out workers past
+            # the batch deadline.
+            if to_submit and not (
+                self._closed.is_set() or getattr(self._service, "_closed", False)
+            ):
+                executor = _federated_search_executor()
                 for state in to_submit:
+                    reader = self._readers[state.provider.key]
+                    if getattr(reader, "_closed", False):
+                        continue
                     future = executor.submit(
                         copy_context().run,
                         run,
@@ -3004,30 +3172,35 @@ class FederatedSearchPager:
                     )
                     state.in_flight = (state.next_url, future)
                     futures[state.provider.key] = future
+        if futures:
             wait(
                 futures.values(),
                 timeout=max(0.0, deadline - time.monotonic()),
             )
-        finally:
-            if executor is not None:
-                executor.shutdown(wait=False, cancel_futures=False)
         for state in states:
             key = state.provider.key
             fetch_counts[key] += 1
-            future = futures[key]
-            if not future.done() or future.cancelled():
+            pending = futures.get(key)
+            if pending is None or not pending.done() or pending.cancelled():
                 # Keep the single in-flight future on the provider state so the
                 # next batch awaits the same running work instead of submitting
                 # a duplicate concurrent request for the same continuation.
-                if future.cancelled():
-                    state.in_flight = None
+                if pending is not None and pending.cancelled():
+                    with self._in_flight_lock:
+                        if (
+                            state.in_flight is not None
+                            and state.in_flight[1] is pending
+                        ):
+                            state.in_flight = None
                 state.retryable_error = ProviderTransportError(
                     f"{key} search page exceeded the batch deadline",
                     category=TransportFailure.TIMEOUT,
                 )
                 continue
-            state.in_flight = None
-            page, error = future.result()
+            with self._in_flight_lock:
+                if state.in_flight is not None and state.in_flight[1] is pending:
+                    state.in_flight = None
+            page, error = pending.result()
             if error is not None:
                 if state.started and not isinstance(error, ProviderContractError):
                     state.retryable_error = error

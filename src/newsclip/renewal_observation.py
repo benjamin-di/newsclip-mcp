@@ -15,11 +15,13 @@ from dataclasses import dataclass
 @dataclass
 class RenewalObservation:
     provider: str
-    issue: Callable[[str], int]
+    issue: Callable[[str], int] | None = None
     revision: int | None = None
+    entered: bool = False
 
     def stamp(self) -> None:
-        self.revision = self.issue(self.provider)
+        if self.issue is not None:
+            self.revision = self.issue(self.provider)
 
 
 _CURRENT: ContextVar[RenewalObservation | None] = ContextVar(
@@ -35,12 +37,12 @@ def current_revision(provider: str) -> int | None:
 @contextmanager
 def observe_renewal(
     provider: str, issue: Callable[[str], int] | None
-) -> Iterator[RenewalObservation | None]:
+) -> Iterator[RenewalObservation]:
     current = _CURRENT.get()
     if current is not None and current.provider == provider:
         yield current
         return
-    observation = RenewalObservation(provider, issue) if issue is not None else None
+    observation = RenewalObservation(provider, issue)
     token = _CURRENT.set(observation)
     try:
         yield observation
@@ -51,6 +53,9 @@ def observe_renewal(
 @contextmanager
 def renewal_observation_point(provider: str) -> Iterator[None]:
     """Stamp completion before releasing the enclosing session authority lock."""
+    current = _CURRENT.get()
+    if current is not None and current.provider == provider:
+        current.entered = True
     try:
         yield
     finally:

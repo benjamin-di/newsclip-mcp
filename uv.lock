@@ -1213,7 +1213,7 @@ wheels = [
 
 [[package]]
 name = "newsclip"
-version = "2.6.13"
+version = "2.7.0"
 source = { editable = "." }
 dependencies = [
     { name = "click" },

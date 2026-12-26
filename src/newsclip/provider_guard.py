@@ -2,15 +2,13 @@
 
 from __future__ import annotations
 
-import fcntl
 import json
 import math
 import os
 import re
 import stat
-import time
 from collections.abc import Callable, Iterator
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from datetime import UTC, datetime, timedelta
 from enum import StrEnum
 from pathlib import Path
@@ -23,8 +21,10 @@ from .errors import PersistenceError
 from .incidents import IncidentPersistenceError, protect_incident_reference
 from .models import FrozenModel, SessionDisposition
 from .private_state import (
+    PrivateStateBusyError,
     PrivateStateError,
     atomic_private_write,
+    exclusive_lock,
     fsync_directory,
 )
 from .provenance import BuildIdentity
@@ -292,44 +292,23 @@ class ProviderGuardStore:
         if not is_provider_key(provider):
             raise ProviderGuardPersistenceError("provider guard key is invalid")
         self._ensure_root()
-        descriptor: int | None = None
-        acquired = False
-        try:
-            descriptor = os.open(
-                self.root / f"{provider}.lock",
-                os.O_CREAT
-                | os.O_RDWR
-                | getattr(os, "O_CLOEXEC", 0)
-                | getattr(os, "O_NOFOLLOW", 0),
-                0o600,
-            )
-            if not stat.S_ISREG(os.fstat(descriptor).st_mode):
-                raise OSError("provider guard lock is not regular")
-            os.fchmod(descriptor, 0o600)
-            deadline = time.monotonic() + self._lock_timeout_seconds
-            while True:
-                try:
-                    fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                    acquired = True
-                    break
-                except BlockingIOError:
-                    if time.monotonic() >= deadline:
-                        raise ProviderGuardBusyError(
-                            "provider guard check is already running"
-                        ) from None
-                    time.sleep(0.05)
+        with ExitStack() as stack:
+            try:
+                stack.enter_context(
+                    exclusive_lock(
+                        self.root / f"{provider}.lock",
+                        timeout_seconds=self._lock_timeout_seconds,
+                    )
+                )
+            except PrivateStateBusyError as error:
+                raise ProviderGuardBusyError(
+                    "provider guard check is already running"
+                ) from error
+            except PrivateStateError as error:
+                raise ProviderGuardPersistenceError(
+                    "provider guard lock failed"
+                ) from error
             yield
-        except ProviderGuardPersistenceError:
-            raise
-        except OSError as error:
-            raise ProviderGuardPersistenceError("provider guard lock failed") from error
-        finally:
-            if descriptor is not None:
-                try:
-                    if acquired:
-                        fcntl.flock(descriptor, fcntl.LOCK_UN)
-                finally:
-                    os.close(descriptor)
 
     def load_locked(self, provider: str) -> ProviderHold | None:
         path = self._hold_path(provider)
@@ -872,14 +851,20 @@ class ProviderGuard:
         return current.hold_id
 
     def clear_session_evidence(
-        self, provider: str, *, hold_id: str | None
+        self,
+        provider: str,
+        *,
+        hold_id: str | None,
+        should_clear: Callable[[ProviderHold], bool] | None = None,
     ) -> ProviderHold | None:
         """Clear only a session-evidence hold after positive session verification.
 
         Mint, promotion and checkpoint callers capture the hold ID before starting
         verification. Defense, operator, local-state and incident-review holds are
         untouched: session verification says nothing about those conditions.
-        Return the cleared hold, or None when no matching hold was cleared."""
+        When ``should_clear`` is provided, it is re-evaluated under the provider
+        guard lock immediately before clearing. Return the cleared hold, or None
+        when no matching hold was cleared."""
 
         self._registry.get(provider)
         if hold_id is None:
@@ -891,6 +876,8 @@ class ProviderGuard:
                 or current.hold_id != hold_id
                 or current.action not in SESSION_EVIDENCE_ACTIONS
             ):
+                return None
+            if should_clear is not None and not should_clear(current):
                 return None
             self._store.clear_locked(provider)
         return current

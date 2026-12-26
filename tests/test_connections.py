@@ -1317,3 +1317,72 @@ def test_legacy_connections_redirect_respects_public_prefix(accounts, tmp_path):
             assert resp.status_code == 308
             assert resp.headers["location"] == "/newsclip/"
             assert resp.headers["cache-control"] == "no-store"
+
+
+def test_disconnect_keeps_phase_2_and_returns_409_while_viewer_link_open_or_saving(
+    accounts, tmp_path
+):
+    app, _, _ = make_app(accounts, tmp_path)
+    with TestClient(app, base_url="http://127.0.0.1") as client:
+        portal = app.state.connections
+        selected = store(portal.controls["alice"].root.parent)
+        candidate, proof = material()
+        selected.promote_browser_session(candidate, proof, expected_generation=None)
+        portal.adapters["alice"]._service_ready()._sessions = selected
+
+        disconnect_calls = 0
+        orig_disconnect = selected.disconnect
+
+        def spy_disconnect(*args, **kwargs):
+            nonlocal disconnect_calls
+            disconnect_calls += 1
+            return orig_disconnect(*args, **kwargs)
+
+        selected.disconnect = spy_disconnect
+
+        browser_login(app, client)
+        controls = portal.controls["alice"]
+        url = owner_connection(client)
+        assert (
+            client.post(
+                url + "/start",
+                json={"layout": "desktop"},
+                headers={"origin": "http://127.0.0.1"},
+            ).status_code
+            == 200
+        )
+        link = portal.links["alice", "fixture"]
+        # Mark link as saving (so relay.cancel cannot close it while it is
+        # committing its browser session).
+        with link.lock:
+            link.state = "saving"
+
+        revision = controls.status("fixture")["revision"]
+        blocked = client.post(
+            "/connections/disconnect",
+            data={"provider": "fixture", "revision": revision},
+            headers={"origin": "http://127.0.0.1"},
+            follow_redirects=False,
+        )
+        assert blocked.status_code == 409
+        assert controls.status("fixture")["phase"] == 2
+        assert disconnect_calls == 0
+
+        # Once the viewer link finishes closing, retrying disconnect succeeds
+        # and transitions controls to phase=1 (disconnected).
+        with link.lock:
+            link.window_id = None
+            link.closing = False
+            link.state = "cancelled"
+
+        retry_revision = controls.status("fixture")["revision"]
+        retried = client.post(
+            "/connections/disconnect",
+            data={"provider": "fixture", "revision": retry_revision},
+            headers={"origin": "http://127.0.0.1"},
+            follow_redirects=False,
+        )
+        assert retried.status_code == 303
+        assert retried.headers["location"] == "/"
+        assert disconnect_calls == 1
+        assert controls.status("fixture")["phase"] == 1

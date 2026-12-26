@@ -12,10 +12,13 @@ import secrets
 import stat
 import threading
 import time
+from collections.abc import Awaitable, Callable, Mapping
+from concurrent.futures import Future, ThreadPoolExecutor
+from concurrent.futures import wait as wait_futures
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 from urllib.parse import parse_qs, urlsplit
 
 from account_connections.ui import action_form
@@ -51,20 +54,27 @@ from .errors import (
 from .models import SessionHealth, SessionStatus
 from .sessions import ServingSessions, SessionStore
 from .subscription_access import SubscriptionAccess
-from .tenancy import application_root, load_users, user_scope
+from .tenancy import User, application_root, load_users, user_scope
 from .ui import renderer_options
+
+if TYPE_CHECKING:
+    from starlette.requests import HTTPConnection, Request
+
+    from .mcp_server import NewsclipMcp
+    from .service import NewsclipService
 
 _LOGGER = logging.getLogger(__name__)
 _CHECK_COOLDOWN_SECONDS = 15.0
 _CHECK_TTL_SECONDS = 600.0
+_CHECK_MAX_WORKERS = 4
 
 
 class _ReservedRelay(Relay):
     """Relay with binding pre-teardown slot reservation so 429 keeps live windows."""
 
-    def __init__(self, *args, **kwargs):
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
         super().__init__(*args, **kwargs)
-        self._lock = threading.RLock()
+        self._lock = threading.RLock()  # type: ignore[assignment]
         self._held_slots = 0
 
     def reserve_slot(self, key: str) -> bool:
@@ -161,10 +171,12 @@ class _ReservedRelay(Relay):
 class ConnectionsConfig:
     oidc: OIDCConfig
     claim: str | None
-    bindings: dict
+    bindings: dict[str, dict[str, str]]
 
     @classmethod
-    def from_env(cls, origin, env=None):
+    def from_env(
+        cls, origin: str, env: Mapping[str, str] | None = None
+    ) -> ConnectionsConfig:
         env = os.environ if env is None else env
         try:
             issuer = env["NEWSCLIP_CONNECTIONS_ISSUER"].rstrip("/")
@@ -228,7 +240,14 @@ class ConnectionsConfig:
 
 
 class Connections:
-    def __init__(self, config, users_path, *, transport=None, clock=time.time):
+    def __init__(
+        self,
+        config: ConnectionsConfig,
+        users_path: Path,
+        *,
+        transport: Any = None,
+        clock: Callable[[], float] = time.time,
+    ) -> None:
         self.config, self.users_path, self.clock = config, users_path, clock
         prefix = urlsplit(config.oidc.public_url).path.rstrip("/")
         viewer = re.compile(
@@ -245,7 +264,10 @@ class Connections:
         )
         self.home = prefix + "/"
         self.connections_base = prefix + "/connections/"
-        self.relays, self.adapters, self.controls, self.links = {}, {}, {}, {}
+        self.relays: dict[str, _ReservedRelay] = {}
+        self.adapters: dict[str, NewsclipMcp] = {}
+        self.controls: dict[str, ConnectionControls] = {}
+        self.links: dict[tuple[str, str], Link] = {}
         self.access: SubscriptionAccess | None = None
         self._start_locks: dict[tuple[str, str], threading.Lock] = {}
         self._start_locks_guard = threading.Lock()
@@ -253,8 +275,14 @@ class Connections:
         self._known_links: dict[tuple[str, str], dict[str, Link]] = {}
         self._draining: set[tuple[str, str]] = set()
         self._checks: dict[tuple[str, str], dict[str, Any]] = {}
+        self._check_epoch: dict[tuple[str, str], int] = {}
         self._checks_lock = threading.Lock()
-        self._check_threads: list[threading.Thread] = []
+        self._check_executor: ThreadPoolExecutor | None = ThreadPoolExecutor(
+            max_workers=_CHECK_MAX_WORKERS,
+            thread_name_prefix="newsclip-check",
+        )
+        self._check_futures: list[Future[None]] = []
+        self._closed = False
 
     @staticmethod
     def _link_still_open(link: Link) -> bool:
@@ -341,7 +369,7 @@ class Connections:
                 self._start_locks[(user, provider)] = lock
             return lock
 
-    def user(self, request):
+    def user(self, request: HTTPConnection) -> str | None:
         identity = self.auth.identity(request)
         if not identity:
             return None
@@ -356,7 +384,9 @@ class Connections:
             return None
         return name if isinstance(name, str) and name in registered else None
 
-    def register(self, user, adapter, backend, origin):
+    def register(
+        self, user: User, adapter: NewsclipMcp, backend: Any, origin: str
+    ) -> _ReservedRelay:
         with user_scope(user.id):
             root = application_root("NEWSCLIP_STATE_HOME", ".local/state")
         controls = ConnectionControls(root)
@@ -365,7 +395,9 @@ class Connections:
         if store is not None and store.root.resolve() != root.resolve():
             raise ValueError("reader and connections must use the same user state root")
 
-        async def authorize(request, link, operation):
+        async def authorize(
+            request: HTTPConnection, link: Link, operation: str
+        ) -> bool:
             return bool(
                 self.user(request) == user.id
                 and link.context
@@ -375,7 +407,7 @@ class Connections:
                 and controls.current(link.key, "default", link.context.target)
             )
 
-        def before_start(link):
+        def before_start(link: Link) -> str | None:
             return (
                 None
                 if link.context
@@ -383,7 +415,7 @@ class Connections:
                 else "cancelled"
             )
 
-        def ended(link, result):
+        def ended(link: Link, result: dict[str, Any]) -> str:
             if result.get("state") == "connected":
                 return "connected"
             if link.context:
@@ -424,10 +456,10 @@ class Connections:
         self.relays[user.id] = relay
         return relay
 
-    def viewer_routes(self, user, prefix="/connect"):
+    def viewer_routes(self, user: str, prefix: str = "/connect") -> list[Any]:
         relay = self.relays[user]
 
-        async def cancel(request):
+        async def cancel(request: Request) -> Response:
             link = relay.find(
                 request.path_params["id"],
                 request.client.host if request.client else "unknown",
@@ -496,7 +528,9 @@ class Connections:
             if getattr(route, "path", "") != prefix + "/{id}/cancel"
         ] + [Route(prefix + "/{id}/cancel", cancel, methods=["POST"])]
 
-    def connection(self, user, provider, *, replace=None):
+    def connection(
+        self, user: str, provider: str, *, replace: str | None = None
+    ) -> Link:
         selected = self.adapters[user]._service_ready()._registry.get(provider)
         if selected.login_recipe is None:
             raise UsageError("this provider does not require sign-in")
@@ -683,19 +717,21 @@ class Connections:
                 if draining_entered:
                     self._draining.discard((user, provider))
 
-    def request(self, user, provider):
+    def request(self, user: str, provider: str) -> str:
         """Requesting an owner page never pauses or supersedes a connection."""
         selected = self.adapters[user]._service_ready()._registry.get(provider)
         if selected.login_recipe is None:
             raise UsageError("this provider does not require sign-in")
         return self.config.oidc.public_url.rstrip("/") + "/#" + provider
 
-    def _store(self, user):
+    def _store(self, user: str) -> SessionStore | None:
         source = self.adapters[user]._service_ready()._sessions
         store = source._store if isinstance(source, ServingSessions) else source
         return store if isinstance(store, SessionStore) else None
 
-    def _own_health(self, service, store, provider: str) -> SessionHealth | None:
+    def _own_health(
+        self, service: NewsclipService, store: SessionStore | None, provider: str
+    ) -> SessionHealth | None:
         own_status = getattr(service, "own_session_status", None)
         if callable(own_status):
             try:
@@ -756,7 +792,6 @@ class Connections:
             if record is None:
                 return None
             if revision is not None and record.get("revision") != revision:
-                self._checks.pop((user, provider), None)
                 return None
             if record.get("state") != "checking":
                 finished = record.get("finished_at")
@@ -774,111 +809,198 @@ class Connections:
 
     def start_check(self, user: str, provider: str) -> bool:
         """Start a bounded background live verification for the user's own session."""
-        service = self.adapters[user]._service_ready()
+        with self._checks_lock:
+            if self._closed or self._check_executor is None:
+                return False
+        adapter = self.adapters[user]
+        try:
+            service = adapter._service_ready()
+        except RuntimeError:
+            if getattr(adapter, "_closed", False):
+                return False
+            raise
         selected = service._registry.get(provider)
         if selected.login_recipe is None:
             raise UsageError("this provider does not require sign-in")
-        control = self.controls[user].status(provider)
-        if control["phase"] != 0:
-            return False
-        revision = control["revision"]
-        now = self.clock()
-        with self._checks_lock:
-            existing = self._checks.get((user, provider))
-            if existing is not None and existing.get("revision") == revision:
-                if existing.get("state") == "checking":
-                    return False
-                finished = existing.get("finished_at")
-                if (
-                    isinstance(finished, int | float)
-                    and now - finished < _CHECK_COOLDOWN_SECONDS
-                ):
-                    return False
-            self._checks[user, provider] = {
-                "state": "checking",
-                "revision": revision,
-                "started_at": now,
-                "finished_at": None,
-                "checked_at": None,
-                "detail": "Running a live subscription check against the publisher…",
-            }
-            self._check_threads = [t for t in self._check_threads if t.is_alive()]
 
-        def run_check() -> None:
-            checked_at = datetime.fromtimestamp(self.clock(), UTC).isoformat()
-            try:
-                service.session_checkpoint(provider)
-            except SessionRequiredError:
-                result_state = "failed"
-                result_detail = (
-                    "Live check failed — sign-in is no longer valid. "
-                    "Reconnect to restore access."
-                )
-            except AccountAlertError:
-                result_state = "failed"
-                result_detail = (
-                    "Publisher reported an account alert — sign in directly "
-                    "on the publisher site, then reconnect."
-                )
-            except ProviderTransportError:
-                result_state = "inconclusive"
-                result_detail = (
-                    "Live check was inconclusive due to a temporary publisher or "
-                    "network issue. Your saved connection was kept."
-                )
-            except (NewsclipError, OSError, ValueError):
-                result_state = "inconclusive"
-                result_detail = (
-                    "Live check could not finish right now. "
-                    "Your saved connection was kept."
-                )
-            except Exception:
-                _LOGGER.exception(
-                    "Unexpected error during live session check for %s/%s",
-                    user,
-                    provider,
-                )
-                result_state = "inconclusive"
-                result_detail = (
-                    "Live check could not finish right now. "
-                    "Your saved connection was kept."
-                )
-            else:
-                result_state = "passed"
-                result_detail = "Live check passed — subscription access is working."
-            finished_at = self.clock()
+        key = (user, provider)
+        for _attempt in range(3):
             with self._checks_lock:
-                current = self._checks.get((user, provider))
-                if current is not None and current.get("revision") == revision:
-                    self._checks[user, provider] = {
-                        "state": result_state,
-                        "revision": revision,
-                        "started_at": now,
-                        "finished_at": finished_at,
-                        "checked_at": checked_at,
-                        "detail": result_detail,
-                    }
+                if self._closed or self._check_executor is None:
+                    return False
+                epoch = self._check_epoch.get(key, 0)
+            control = self.controls[user].status(provider)
+            if control["phase"] != 0:
+                return False
+            revision = control["revision"]
+            now = self.clock()
+            check_token = object()
 
-        thread = threading.Thread(
-            target=run_check,
-            name=f"newsclip-check-{user}-{provider}",
-            daemon=True,
-        )
-        with self._checks_lock:
-            self._check_threads.append(thread)
-        thread.start()
-        return True
+            def run_check(
+                *,
+                expected_revision: str | None = revision,
+                started_at: float = now,
+                token: object = check_token,
+            ) -> None:
+                with self._checks_lock:
+                    if self._closed:
+                        return
+                    current = self._checks.get(key)
+                    if (
+                        current is None
+                        or current.get("state") != "checking"
+                        or current.get("revision") != expected_revision
+                        or current.get("token") is not token
+                    ):
+                        return
+                try:
+                    live_control = self.controls[user].status(provider)
+                except Exception:
+                    with self._checks_lock:
+                        current = self._checks.get(key)
+                        if current is not None and current.get("token") is token:
+                            self._checks.pop(key, None)
+                            self._check_epoch[key] = self._check_epoch.get(key, 0) + 1
+                    return
+                with self._checks_lock:
+                    if self._closed:
+                        return
+                    current = self._checks.get(key)
+                    if (
+                        current is None
+                        or current.get("state") != "checking"
+                        or current.get("revision") != expected_revision
+                        or current.get("token") is not token
+                    ):
+                        return
+                    if (
+                        live_control["phase"] != 0
+                        or live_control["revision"] != expected_revision
+                    ):
+                        self._checks.pop(key, None)
+                        self._check_epoch[key] = self._check_epoch.get(key, 0) + 1
+                        return
+                checked_at = datetime.fromtimestamp(self.clock(), UTC).isoformat()
+                try:
+                    service.session_checkpoint(provider)
+                except SessionRequiredError:
+                    result_state = "failed"
+                    result_detail = (
+                        "Live check failed — sign-in is no longer valid. "
+                        "Reconnect to restore access."
+                    )
+                except AccountAlertError:
+                    result_state = "failed"
+                    result_detail = (
+                        "Publisher reported an account alert — sign in directly "
+                        "on the publisher site, then reconnect."
+                    )
+                except ProviderTransportError:
+                    result_state = "inconclusive"
+                    result_detail = (
+                        "Live check was inconclusive due to a temporary publisher or "
+                        "network issue. Your saved connection was kept."
+                    )
+                except (NewsclipError, OSError, ValueError):
+                    result_state = "inconclusive"
+                    result_detail = (
+                        "Live check could not finish right now. "
+                        "Your saved connection was kept."
+                    )
+                except Exception:
+                    _LOGGER.exception(
+                        "Unexpected error during live session check for %s/%s",
+                        user,
+                        provider,
+                    )
+                    result_state = "inconclusive"
+                    result_detail = (
+                        "Live check could not finish right now. "
+                        "Your saved connection was kept."
+                    )
+                else:
+                    result_state = "passed"
+                    result_detail = (
+                        "Live check passed — subscription access is working."
+                    )
+                finished_at = self.clock()
+                with self._checks_lock:
+                    current = self._checks.get(key)
+                    if (
+                        current is not None
+                        and current.get("revision") == expected_revision
+                        and current.get("token") is token
+                    ):
+                        self._checks[key] = {
+                            "state": result_state,
+                            "revision": expected_revision,
+                            "started_at": started_at,
+                            "finished_at": finished_at,
+                            "checked_at": checked_at,
+                            "detail": result_detail,
+                        }
+
+            with self._checks_lock:
+                if self._closed or self._check_executor is None:
+                    return False
+                if self._check_epoch.get(key, 0) != epoch:
+                    continue
+                existing = self._checks.get(key)
+                if existing is not None and existing.get("revision") == revision:
+                    if existing.get("state") == "checking":
+                        return False
+                    finished = existing.get("finished_at")
+                    if (
+                        isinstance(finished, int | float)
+                        and now - finished < _CHECK_COOLDOWN_SECONDS
+                    ):
+                        return False
+                self._check_epoch[key] = epoch + 1
+                self._checks[key] = {
+                    "state": "checking",
+                    "revision": revision,
+                    "token": check_token,
+                    "started_at": now,
+                    "finished_at": None,
+                    "checked_at": None,
+                    "detail": (
+                        "Running a live subscription check against the publisher…"
+                    ),
+                }
+                self._check_futures = [f for f in self._check_futures if not f.done()]
+                try:
+                    future = self._check_executor.submit(run_check)
+                except RuntimeError:
+                    current = self._checks.get(key)
+                    if current is not None and current.get("token") is check_token:
+                        self._checks.pop(key, None)
+                        self._check_epoch[key] = self._check_epoch.get(key, 0) + 1
+                    return False
+                self._check_futures.append(future)
+            return True
+        return False
 
     def wait_checks(self, timeout: float = 10.0) -> None:
         """Wait for any in-flight live checks to finish (primarily for tests)."""
-        deadline = time.monotonic() + timeout
         with self._checks_lock:
-            threads = list(self._check_threads)
-        for thread in threads:
-            remaining = max(0.0, deadline - time.monotonic())
-            thread.join(timeout=remaining)
+            futures = [f for f in self._check_futures if not f.done()]
+        if futures:
+            wait_futures(futures, timeout=max(0.0, timeout))
 
-    def statuses(self, user, *, include_replace: bool = False):
+    def close(self, *, wait: bool = True) -> None:
+        """Shut down the background live-check executor cleanly (idempotent)."""
+        with self._checks_lock:
+            if self._closed:
+                return
+            self._closed = True
+            executor = self._check_executor
+            self._check_executor = None
+        if executor is not None:
+            executor.shutdown(wait=wait, cancel_futures=True)
+
+    def statuses(
+        self, user: str, *, include_replace: bool = False
+    ) -> list[dict[str, Any]]:
         service = self.adapters[user]._service_ready()
         store = self._store(user)
         if (
@@ -1032,21 +1154,38 @@ class Connections:
             )
         return items
 
-    def page(self, body, *, refresh=False, intro="", suite=None):
-        return connection_page(
-            "News subscriptions",
-            body,
-            intro=intro,
-            refresh=refresh,
-            login_url=self.connections_base + "login",
-            suite=suite,
-            **renderer_options(connection_page),
+    def page(
+        self,
+        body: str,
+        *,
+        refresh: bool = False,
+        intro: str = "",
+        suite: Any = None,
+    ) -> str:
+        return str(
+            connection_page(
+                "News subscriptions",
+                body,
+                intro=intro,
+                refresh=refresh,
+                login_url=self.connections_base + "login",
+                suite=suite,
+                **renderer_options(connection_page),
+            )
         )
 
-    def form(self, action, provider, text, *, revision=None, replace=None):
+    def form(
+        self,
+        action: str,
+        provider: str,
+        text: str,
+        *,
+        revision: str | None = None,
+        replace: str | None = None,
+    ) -> str:
         fence = (
             f'<input type="hidden" name="revision" value="{html.escape(revision)}">'
-            if action in ("cancel", "disconnect")
+            if action in ("cancel", "disconnect") and revision is not None
             else ""
         )
         if replace is not None and action == "start":
@@ -1080,7 +1219,7 @@ class Connections:
             )
         return form
 
-    async def index(self, request):
+    async def index(self, request: Request) -> Response:
         identity = self.auth.identity(request)
         if not identity:
             return self.auth.entry(request)
@@ -1106,7 +1245,13 @@ class Connections:
             )
         suite = self.auth.suite(request)
 
-        def load_index():
+        def load_index() -> tuple[
+            list[dict[str, Any]],
+            dict[str, tuple[dict[str, Any], list[tuple[str, str]], bool, bool]] | None,
+            set[str] | None,
+            bool,
+            dict[tuple[str, str], tuple[str, str, str] | None],
+        ]:
             loaded_statuses = self.statuses(user, include_replace=True)
             sharing_snapshots = None
             sharing_members = None
@@ -1427,14 +1572,15 @@ class Connections:
 
     def sharing_body(
         self,
-        user,
-        provider,
-        status,
+        user: str,
+        provider: str,
+        status: dict[str, Any],
         *,
-        snapshot=None,
-        members=None,
-        shared_health=None,
-    ):
+        snapshot: tuple[dict[str, Any], list[tuple[str, str]], bool, bool]
+        | None = None,
+        members: set[str] | None = None,
+        shared_health: dict[tuple[str, str], tuple[str, str, str] | None] | None = None,
+    ) -> str:
         assert self.access is not None
         if snapshot is not None:
             row, offered, unavailable, admitted_ok = snapshot
@@ -1621,7 +1767,7 @@ class Connections:
         parts.append("</details></div>")
         return "".join(parts)
 
-    async def sharing_action(self, request):
+    async def sharing_action(self, request: Request) -> Response:
         user = self.user(request)
         if user is None or not self.auth.origin_ok(request):
             return self.auth.refused(request)
@@ -1659,7 +1805,7 @@ class Connections:
             return Response(status_code=400)
         access = self.access
 
-        def apply():
+        def apply() -> None:
             if action == "choose":
                 access.choose(
                     user,
@@ -1715,7 +1861,7 @@ class Connections:
             )
         return RedirectResponse(self.home, status_code=303)
 
-    async def status(self, request):
+    async def status(self, request: Request) -> Response:
         user = self.user(request)
         if not user:
             return Response(status_code=401)
@@ -1724,7 +1870,7 @@ class Connections:
         )
         return JSONResponse({"providers": providers})
 
-    async def action(self, request):
+    async def action(self, request: Request) -> Response:
         user = self.user(request)
         if not user or not self.auth.origin_ok(request):
             return self.auth.refused(request)
@@ -1780,7 +1926,7 @@ class Connections:
                 )
             settled_ids: set[str] = set()
 
-            def drain_links():
+            def drain_links() -> None:
                 with self._start_lock(user, provider):
                     if action == "disconnect":
                         status = self.controls[user].status(provider)
@@ -1818,15 +1964,30 @@ class Connections:
 
             await adapter.dispatcher.run(drain_links)
             if action == "disconnect":
+                assert disconnect_revision is not None
+                active_disconnect_revision = disconnect_revision
 
-                def disconnect():
+                def disconnect() -> None:
+                    with self._start_lock(user, provider):
+                        if not self.controls[user].disconnect_current(
+                            provider, "default", active_disconnect_revision
+                        ):
+                            return
+                        if self._pending_close.get((user, provider)) or any(
+                            self._link_still_open(item)
+                            for item in self._provider_links(user, provider)
+                        ):
+                            raise UsageError(
+                                "A sign-in window is still closing. "
+                                "Wait a moment and retry disconnecting."
+                            )
                     service = adapter._service_ready()
                     store = self._store(user)
                     if store is None:
                         raise UsageError("session storage is unavailable")
                     store.disconnect(
                         provider,
-                        connection_revision=disconnect_revision,
+                        connection_revision=active_disconnect_revision,
                         drain=service._release_browser,
                     )
                     with self._start_lock(user, provider):
@@ -1897,7 +2058,7 @@ class Connections:
             )
         return RedirectResponse(self.home, status_code=303)
 
-    async def check_action(self, request):
+    async def check_action(self, request: Request) -> Response:
         user = self.user(request)
         if not user or not self.auth.origin_ok(request):
             return self.auth.refused(request)
@@ -1916,7 +2077,7 @@ class Connections:
             if payload:
                 return Response(status_code=400)
 
-            def start_all():
+            def start_all() -> None:
                 for item in self.statuses(user):
                     if item["state"] == "connected":
                         self.start_check(user, item["provider"])
@@ -1944,8 +2105,8 @@ class Connections:
             return Response(status_code=409)
         return RedirectResponse(self.home + "#" + provider, status_code=303)
 
-    def routes(self):
-        async def legacy_home(_request):
+    def routes(self) -> list[Route]:
+        async def legacy_home(_request: Request) -> Response:
             return RedirectResponse(
                 self.home,
                 status_code=308,
@@ -1972,8 +2133,10 @@ class Connections:
             ),
         ]
 
-        def fixed_origin(endpoint):
-            async def checked(request):
+        def fixed_origin(
+            endpoint: Callable[[Request], Awaitable[Response]],
+        ) -> Callable[[Request], Awaitable[Response]]:
+            async def checked(request: Request) -> Response:
                 target = urlsplit(self.config.oidc.public_url)
                 origins = request.headers.getlist("origin")
                 if request.headers.getlist("host") != [target.netloc] or (

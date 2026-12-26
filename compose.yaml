@@ -1,6 +1,6 @@
 services:
   newsclip:
-    image: ghcr.io/benjamin-di/newsclip-mcp:${NEWSCLIP_VERSION:-0.7.0}
+    image: ghcr.io/benjamin-di/newsclip-mcp:${NEWSCLIP_VERSION:?NEWSCLIP_VERSION must be set}
     build:
       context: .
       target: server
@@ -43,7 +43,7 @@ services:
         condition: service_healthy
 
   newsclip-login:
-    image: ghcr.io/benjamin-di/newsclip-login-browser:${NEWSCLIP_VERSION:-0.7.0}
+    image: ghcr.io/benjamin-di/newsclip-login-browser:${NEWSCLIP_VERSION:?NEWSCLIP_VERSION must be set}
     build:
       context: .
       target: login

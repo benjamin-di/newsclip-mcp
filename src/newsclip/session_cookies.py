@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import math
-from collections.abc import Mapping
+from collections.abc import Collection, Mapping, Sequence
 from datetime import datetime
 
 from pydantic import ValidationError
@@ -207,8 +207,10 @@ def _reject_storage_origins(payload: Mapping[object, object]) -> None:
         )
 
 
-def cookie_domain_allowed(domain: str, allowed_domains: frozenset[str]) -> bool:
+def cookie_domain_allowed(domain: str, allowed_domains: Collection[str]) -> bool:
     candidate = domain.strip().lower().lstrip(".")
+    if not candidate:
+        return False
     return any(
         candidate == allowed.lower().lstrip(".")
         or candidate.endswith(f".{allowed.lower().lstrip('.')}")
@@ -216,12 +218,111 @@ def cookie_domain_allowed(domain: str, allowed_domains: frozenset[str]) -> bool:
     )
 
 
+NYT_SESSION_COOKIE_NAME = "nyt-s"
+
+
+def cookie_name_matches_prefixes(name: str, prefixes: Sequence[str]) -> bool:
+    """Case-insensitive prefix check for provider session cookie names."""
+
+    lowered = name.lower()
+    return any(lowered.startswith(prefix.lower()) for prefix in prefixes)
+
+
+def is_exact_cookie_name(name: str, expected: str) -> bool:
+    """Case-insensitive exact equality check for a cookie name."""
+
+    return name.lower() == expected.lower()
+
+
+def is_nyt_session_cookie_name(name: str) -> bool:
+    """Match NYT's durable authority cookie exactly (never ``nyt-s-present``)."""
+
+    return is_exact_cookie_name(name, NYT_SESSION_COOKIE_NAME)
+
+
+def _cookie_fields(
+    cookie: PortableCookie | Mapping[str, object],
+) -> tuple[str, str, str]:
+    if isinstance(cookie, PortableCookie):
+        return cookie.name, cookie.value, cookie.domain
+    return (
+        str(cookie.get("name") or ""),
+        str(cookie.get("value") or ""),
+        str(cookie.get("domain") or ""),
+    )
+
+
+def has_matching_cookie(
+    cookies: Sequence[PortableCookie | Mapping[str, object]],
+    *,
+    allowed_domains: Collection[str] | None = None,
+    exact_names: Collection[str] = (),
+    prefixes: Sequence[str] = (),
+    require_value: bool = True,
+    strip_value: bool = False,
+) -> bool:
+    """Return whether any cookie matches the requested domain, name, and value rules."""
+
+    normalized_exact = frozenset(name.lower() for name in exact_names)
+    for cookie in cookies:
+        name, value, domain = _cookie_fields(cookie)
+        if allowed_domains is not None and not cookie_domain_allowed(
+            domain, allowed_domains
+        ):
+            continue
+        effective_value = value.strip() if strip_value else value
+        if require_value and not effective_value:
+            continue
+        if normalized_exact:
+            if name.lower() not in normalized_exact:
+                continue
+        elif prefixes and not cookie_name_matches_prefixes(name, prefixes):
+            continue
+        return True
+    return False
+
+
+def has_provider_session_cookie(
+    provider_key: str,
+    cookies: Sequence[PortableCookie | Mapping[str, object]],
+    *,
+    prefixes: Sequence[str] = (),
+    allowed_domains: Collection[str] | None = None,
+    strip_value: bool = False,
+) -> bool:
+    """Return whether a provider's session authority cookie is present.
+
+    NYT always uses exact case-insensitive name matching on ``nyt-s`` so a
+    boolean hint cookie like ``nyt-s-present=0`` can never satisfy the check.
+    """
+
+    if provider_key == "nyt":
+        return has_matching_cookie(
+            cookies,
+            allowed_domains=allowed_domains,
+            exact_names=(NYT_SESSION_COOKIE_NAME,),
+            strip_value=strip_value,
+        )
+    return has_matching_cookie(
+        cookies,
+        allowed_domains=allowed_domains,
+        prefixes=prefixes,
+        strip_value=strip_value,
+    )
+
+
 __all__ = [
+    "NYT_SESSION_COOKIE_NAME",
     "SessionCookieError",
     "SessionCookieFormatError",
     "SessionCookiesMissing",
     "cookie_domain_allowed",
+    "cookie_name_matches_prefixes",
+    "has_matching_cookie",
+    "has_provider_session_cookie",
     "is_challenge_vendor_cookie",
+    "is_exact_cookie_name",
+    "is_nyt_session_cookie_name",
     "normalize_browser_cookie_export",
     "normalize_cookie_import",
 ]

@@ -7,10 +7,12 @@ interrupted dispatch is never silently replayed. All URLs stay private.
 
 from __future__ import annotations
 
+import json
 from collections.abc import Callable, Iterator
 from contextlib import ExitStack, contextmanager
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from typing import Any, overload
 from uuid import UUID, uuid4
 
 from pydantic import AwareDatetime, Field, HttpUrl, ValidationError
@@ -59,6 +61,32 @@ class RecoveryRecord(FrozenModel):
     #: timestamps make that proof durable and single-use across processes.
     last_failed_at: AwareDatetime | None = None
     last_reconciliation_check_at: AwareDatetime | None = None
+    #: Ordered proof metadata for deferred session-evidence hold clearance.
+    verified_renewal_revision: int | None = None
+    verified_hold_id: str | None = None
+    #: True once exact-URL verification was dispatched for this request.
+    article_dispatched: bool = False
+    #: Session evidence already observed when exact-URL verification dispatched.
+    article_dispatched_generation_id: UUID | None = None
+    article_dispatched_session_verified: bool = False
+    article_dispatched_renewal_revision: int | None = None
+    #: True once an in-flight attempt entered login after read-phase session loss.
+    login_phase_entered: bool = False
+
+
+_CLEAR_ARTICLE_DISPATCH: dict[str, Any] = {
+    "article_dispatched": False,
+    "article_dispatched_generation_id": None,
+    "article_dispatched_session_verified": False,
+    "article_dispatched_renewal_revision": None,
+}
+
+_CLEAR_TERMINAL_METADATA: dict[str, Any] = {
+    "verified_renewal_revision": None,
+    "verified_hold_id": None,
+    "login_phase_entered": False,
+    **_CLEAR_ARTICLE_DISPATCH,
+}
 
 
 class RecoveryStore:
@@ -149,7 +177,22 @@ class RecoveryStore:
                 ),
             }
         )
-        payload = record.model_dump_json().encode()
+        data = record.model_dump(mode="json")
+        if record.verified_renewal_revision is None:
+            data.pop("verified_renewal_revision", None)
+        if record.verified_hold_id is None:
+            data.pop("verified_hold_id", None)
+        if not record.article_dispatched:
+            data.pop("article_dispatched", None)
+        if record.article_dispatched_generation_id is None:
+            data.pop("article_dispatched_generation_id", None)
+        if not record.article_dispatched_session_verified:
+            data.pop("article_dispatched_session_verified", None)
+        if record.article_dispatched_renewal_revision is None:
+            data.pop("article_dispatched_renewal_revision", None)
+        if not record.login_phase_entered:
+            data.pop("login_phase_entered", None)
+        payload = json.dumps(data, separators=(",", ":")).encode()
         if len(payload) > _MAX_BYTES:
             raise PersistenceError("recovery state exceeds size limit")
         atomic_private_write(self._path(record.provider), payload)
@@ -376,6 +419,7 @@ class RecoveryStore:
                         record.model_copy(
                             update={
                                 "last_failed_at": now,
+                                **_CLEAR_TERMINAL_METADATA,
                                 "health": health.model_copy(
                                     update={
                                         "status": RecoveryStatus.FAILED,
@@ -389,19 +433,24 @@ class RecoveryStore:
                     return None
                 # Once the operation lock is available the old worker is gone.
                 # Reconcile once using read-only proof; never replay its login.
-                return self._write(
-                    record.model_copy(
+                # A crash after entering login (following read-phase session
+                # loss) still needs one post-crash read-only exact-URL check
+                # to observe whether login landed; a crash during a
+                # replacement-generation read never entered login and keeps its
+                # recorded dispatch evidence.
+                update: dict[str, Any] = {
+                    "reconciliation_started": True,
+                    "login_phase_entered": False,
+                    "health": health.model_copy(
                         update={
-                            "reconciliation_started": True,
-                            "health": health.model_copy(
-                                update={
-                                    "diagnostic_id": diagnostic_id,
-                                    "reason": "interrupted_recovery",
-                                }
-                            ),
+                            "diagnostic_id": diagnostic_id,
+                            "reason": "interrupted_recovery",
                         }
-                    )
-                )
+                    ),
+                }
+                if record.login_phase_entered:
+                    update.update(_CLEAR_ARTICLE_DISPATCH)
+                return self._write(record.model_copy(update=update))
             if (
                 health.status is RecoveryStatus.SUCCEEDED
                 or health.next_attempt_at is None
@@ -463,6 +512,8 @@ class RecoveryStore:
                     update={
                         "last_reconciliation_check_at": verified_check_at,
                         "reconciliation_started": True,
+                        "login_phase_entered": False,
+                        **_CLEAR_ARTICLE_DISPATCH,
                     }
                 )
             )
@@ -480,7 +531,11 @@ class RecoveryStore:
                 return None
             return self._write(
                 self._reserve(record, diagnostic_id).model_copy(
-                    update={"reconciliation_started": True}
+                    update={
+                        "reconciliation_started": True,
+                        "login_phase_entered": False,
+                        **_CLEAR_ARTICLE_DISPATCH,
+                    }
                 )
             )
 
@@ -500,7 +555,14 @@ class RecoveryStore:
                 )
             )
 
-    def defer(self, provider: str, *, until: datetime, reason: str) -> None:
+    def defer(
+        self,
+        provider: str,
+        *,
+        until: datetime,
+        reason: str,
+        interrupted_running: bool = True,
+    ) -> None:
         """A pre-dispatch guard delays work without spending an attempt."""
         with self._locked(provider):
             record = self.load(provider)
@@ -508,6 +570,124 @@ class RecoveryStore:
                 RecoveryStatus.PENDING,
                 RecoveryStatus.RUNNING,
             }:
+                return
+            was_running = record.health.status is RecoveryStatus.RUNNING
+            update: dict[str, Any] = {
+                "reconciliation_started": (
+                    record.reconciliation_started or was_running
+                ),
+                "login_phase_entered": False,
+                "health": record.health.model_copy(
+                    update={
+                        "status": RecoveryStatus.PENDING,
+                        "next_attempt_at": max(until, record.not_before),
+                        "reason": reason,
+                    }
+                ),
+            }
+            if (
+                interrupted_running
+                and was_running
+                and not record.reconciliation_started
+                and record.login_phase_entered
+            ):
+                update.update(_CLEAR_ARTICLE_DISPATCH)
+            self._write(record.model_copy(update=update))
+
+    def defer_before_dispatch(
+        self,
+        provider: str,
+        *,
+        previous: RecoveryRecord,
+        until: datetime,
+        reason: str,
+    ) -> None:
+        """Undo an unstarted claim when a guard intervenes before any I/O."""
+        with self._locked(provider):
+            record = self.load(provider)
+            if record is None or record.health.status not in {
+                RecoveryStatus.PENDING,
+                RecoveryStatus.RUNNING,
+            }:
+                return
+            if (
+                previous.health.status is RecoveryStatus.PENDING
+                and record.health.status is RecoveryStatus.RUNNING
+                and record.health.request_id == previous.health.request_id
+            ):
+                self._write(
+                    record.model_copy(
+                        update={
+                            "window_started_at": previous.window_started_at,
+                            "not_before": previous.not_before,
+                            "attempt_diagnostic_id": previous.attempt_diagnostic_id,
+                            "reconciliation_started": previous.reconciliation_started,
+                            "verified_renewal_revision": (
+                                previous.verified_renewal_revision
+                            ),
+                            "verified_hold_id": previous.verified_hold_id,
+                            "article_dispatched": previous.article_dispatched,
+                            "article_dispatched_generation_id": (
+                                previous.article_dispatched_generation_id
+                            ),
+                            "article_dispatched_session_verified": (
+                                previous.article_dispatched_session_verified
+                            ),
+                            "article_dispatched_renewal_revision": (
+                                previous.article_dispatched_renewal_revision
+                            ),
+                            "login_phase_entered": previous.login_phase_entered,
+                            "health": previous.health.model_copy(
+                                update={
+                                    "status": RecoveryStatus.PENDING,
+                                    "next_attempt_at": max(until, previous.not_before),
+                                    "reason": reason,
+                                }
+                            ),
+                        }
+                    )
+                )
+                return
+            if (
+                previous.health.status is RecoveryStatus.FAILED
+                and record.health.status is RecoveryStatus.RUNNING
+                and record.health.request_id == previous.health.request_id
+            ):
+                self._write(
+                    record.model_copy(
+                        update={
+                            "window_started_at": previous.window_started_at,
+                            "not_before": previous.not_before,
+                            "attempt_diagnostic_id": previous.attempt_diagnostic_id,
+                            "reconciliation_started": previous.reconciliation_started,
+                            "last_reconciliation_check_at": (
+                                previous.last_reconciliation_check_at
+                            ),
+                            "verified_renewal_revision": (
+                                previous.verified_renewal_revision
+                            ),
+                            "verified_hold_id": previous.verified_hold_id,
+                            "article_dispatched": previous.article_dispatched,
+                            "article_dispatched_generation_id": (
+                                previous.article_dispatched_generation_id
+                            ),
+                            "article_dispatched_session_verified": (
+                                previous.article_dispatched_session_verified
+                            ),
+                            "article_dispatched_renewal_revision": (
+                                previous.article_dispatched_renewal_revision
+                            ),
+                            "login_phase_entered": previous.login_phase_entered,
+                            "health": previous.health.model_copy(
+                                update={
+                                    "next_attempt_at": max(
+                                        until, self.retry_not_before(previous)
+                                    ),
+                                }
+                            ),
+                        }
+                    )
+                )
                 return
             was_running = record.health.status is RecoveryStatus.RUNNING
             self._write(
@@ -519,7 +699,7 @@ class RecoveryStore:
                         "health": record.health.model_copy(
                             update={
                                 "status": RecoveryStatus.PENDING,
-                                "next_attempt_at": until,
+                                "next_attempt_at": max(until, record.not_before),
                                 "reason": reason,
                             }
                         ),
@@ -573,6 +753,7 @@ class RecoveryStore:
                 self._write(
                     record.model_copy(
                         update={
+                            **_CLEAR_TERMINAL_METADATA,
                             "health": record.health.model_copy(
                                 update={
                                     "status": RecoveryStatus.FAILED,
@@ -616,6 +797,7 @@ class RecoveryStore:
             return self._write(
                 record.model_copy(
                     update={
+                        **_CLEAR_TERMINAL_METADATA,
                         "health": record.health.model_copy(
                             update={
                                 "status": RecoveryStatus.SUCCEEDED,
@@ -625,12 +807,18 @@ class RecoveryStore:
                                 "reason": None,
                                 "next_attempt_at": None,
                             }
-                        )
+                        ),
                     }
                 )
             )
 
-    def session_verified(self, record: RecoveryRecord) -> None:
+    def session_verified(
+        self,
+        record: RecoveryRecord,
+        *,
+        renewal_revision: int | None = None,
+        hold_id: str | None = None,
+    ) -> None:
         with self._locked(record.provider):
             current = self.load(record.provider)
             if current is None or current.health.request_id != record.health.request_id:
@@ -638,11 +826,77 @@ class RecoveryStore:
             self._write(
                 current.model_copy(
                     update={
+                        "verified_renewal_revision": (
+                            renewal_revision
+                            if renewal_revision is not None
+                            else current.verified_renewal_revision
+                        ),
+                        "verified_hold_id": (
+                            hold_id if hold_id is not None else current.verified_hold_id
+                        ),
                         "health": current.health.model_copy(
                             update={
                                 "session_verified": True,
                             }
-                        )
+                        ),
+                    }
+                )
+            )
+
+    @overload
+    def mark_article_dispatched(
+        self,
+        record: RecoveryRecord,
+        *,
+        allow: None = None,
+        generation_id: UUID | None = None,
+        session_verified: bool = False,
+        renewal_revision: int | None = None,
+    ) -> RecoveryRecord: ...
+
+    @overload
+    def mark_article_dispatched(
+        self,
+        record: RecoveryRecord,
+        *,
+        allow: Callable[[], bool],
+        generation_id: UUID | None = None,
+        session_verified: bool = False,
+        renewal_revision: int | None = None,
+    ) -> RecoveryRecord | None: ...
+
+    def mark_article_dispatched(
+        self,
+        record: RecoveryRecord,
+        *,
+        allow: Callable[[], bool] | None = None,
+        generation_id: UUID | None = None,
+        session_verified: bool = False,
+        renewal_revision: int | None = None,
+    ) -> RecoveryRecord | None:
+        """Persist exact-URL dispatch before invoking article verification."""
+        with self._locked(record.provider):
+            current = self.load(record.provider)
+            if current is None or current.health.request_id != record.health.request_id:
+                raise PersistenceError(
+                    "recovery request changed during article dispatch"
+                )
+            if allow is not None and not allow():
+                return None
+            if (
+                current.article_dispatched
+                and current.article_dispatched_generation_id == generation_id
+                and current.article_dispatched_session_verified == session_verified
+                and current.article_dispatched_renewal_revision == renewal_revision
+            ):
+                return current
+            return self._write(
+                current.model_copy(
+                    update={
+                        "article_dispatched": True,
+                        "article_dispatched_generation_id": generation_id,
+                        "article_dispatched_session_verified": session_verified,
+                        "article_dispatched_renewal_revision": renewal_revision,
                     }
                 )
             )
@@ -655,7 +909,11 @@ class RecoveryStore:
                 raise PersistenceError(
                     "recovery request changed during session diagnosis"
                 )
-            return self._write(current.model_copy(update={"session_required": True}))
+            return self._write(
+                current.model_copy(
+                    update={"session_required": True, "login_phase_entered": True}
+                )
+            )
 
     def finish(
         self,
@@ -685,12 +943,15 @@ class RecoveryStore:
                 current.model_copy(
                     update={
                         "last_failed_at": None if article_verified else self._now(),
+                        **_CLEAR_TERMINAL_METADATA,
                         "health": current.health.model_copy(
                             update={
                                 "status": RecoveryStatus.SUCCEEDED
                                 if article_verified
                                 else RecoveryStatus.FAILED,
-                                "session_verified": session_verified,
+                                "session_verified": (
+                                    current.health.session_verified or session_verified
+                                ),
                                 "article_verified": article_verified,
                                 "reason": reason,
                                 "next_attempt_at": None,

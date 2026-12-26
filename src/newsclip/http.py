@@ -24,15 +24,15 @@ from curl_cffi.requests import BrowserTypeLiteral
 from curl_cffi.requests.cookies import CookieTypes
 from pydantic import ValidationError
 
-from .browser_runtime.events import (
+from .errors import ProviderTransportError, TransportFailure
+from .http_events import (
     HttpAttemptEvent,
     HttpAttemptOutcome,
+    HttpAttemptTrace,
     HttpOperationRole,
     HttpRetryReason,
     HttpRouteMode,
-    RuntimeTrace,
 )
-from .errors import ProviderTransportError, TransportFailure
 from .models import (
     DEFAULT_HTTP_IMPERSONATION,
     PortableCookie,
@@ -89,7 +89,7 @@ class CurlCffiHttpClient:
         headers_by_host: Mapping[str, Callable[[], Mapping[str, str]]] | None = None,
         http_version: CurlHttpVersion | None = None,
         default_headers: bool = True,
-        trace: RuntimeTrace | None = None,
+        trace: HttpAttemptTrace | None = None,
         clock: Callable[[], float] = time.monotonic,
     ) -> None:
         self._impersonate = impersonate

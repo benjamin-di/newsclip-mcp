@@ -1154,6 +1154,23 @@ def current_timing_invocation_id() -> str | None:
     return value if value is not None and _IDENTIFIER.fullmatch(value) else None
 
 
+def live_invocation_mirror_enabled() -> bool:
+    """Return True only when an explicit live-invocation incident mirror is active.
+
+    Long-lived servers and ordinary CLI invocations must not mirror incidents
+    into ``traces/incidents/`` across requests.
+    """
+
+    invocation_id = os.environ.get("NEWSCLIP_INVOCATION_ID")
+    if not invocation_id or not _IDENTIFIER.fullmatch(invocation_id):
+        return False
+    if os.environ.get("NEWSCLIP_LIVE_MODE") in {"warm", "cold"}:
+        return True
+    return bool(os.environ.get("NEWSCLIP_TRACE_HOME")) and not invocation_id.startswith(
+        "cli-"
+    )
+
+
 def read_timing_file(path: Path) -> TimingRun:
     records: list[TimingRecord] = []
     with Path(path).open("r", encoding="utf-8") as handle:

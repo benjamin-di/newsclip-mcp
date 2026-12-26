@@ -16,11 +16,16 @@ from uuid import uuid4
 from pydantic import HttpUrl
 
 from .account_keys import require_account_key
+from .browser_runtime.leases import LeaseBusyError, LeaseManager
 from .browser_verification import _same_document
 from .connection_controls import ConnectionControls
 from .errors import ProviderTransportError
 from .models import PortableCookie, RawFetch, SessionArtifact
-from .session_cookies import SessionCookiesMissing, normalize_browser_cookie_export
+from .session_cookies import (
+    SessionCookiesMissing,
+    has_provider_session_cookie,
+    normalize_browser_cookie_export,
+)
 from .sessions import SessionStore
 from .tenancy import application_root, load_users, require_user, user_scope
 
@@ -64,27 +69,12 @@ def _has_session_cookie(
     prefixes: tuple[str, ...],
     allowed_domains: Collection[str],
 ) -> bool:
-    def _domain_allowed(cookie: PortableCookie) -> bool:
-        host = cookie.domain.lower().lstrip(".")
-        return bool(host) and any(
-            host == domain or host.endswith(f".{domain}") for domain in allowed_domains
-        )
-
-    if provider_key == "nyt":
-        return any(
-            cookie.name.lower() == "nyt-s"
-            and bool(cookie.value)
-            and _domain_allowed(cookie)
-            for cookie in cookies
-        )
-    if prefixes:
-        return any(
-            cookie.name.lower().startswith(prefixes)
-            and bool(cookie.value)
-            and _domain_allowed(cookie)
-            for cookie in cookies
-        )
-    return any(bool(cookie.value) and _domain_allowed(cookie) for cookie in cookies)
+    return has_provider_session_cookie(
+        provider_key,
+        cookies,
+        prefixes=prefixes,
+        allowed_domains=allowed_domains,
+    )
 
 
 def human_signin(
@@ -137,11 +127,11 @@ def human_signin(
     controls = ConnectionControls(root)
     if not controls.current(provider_key, account_key, revision):
         raise ValueError("sign-in target has been replaced or disconnected")
+    leases = LeaseManager(root / "locks")
     profile_id = uuid4()
     profile = (
         root / "browser-profiles" / provider_key / f"{account_key}--{profile_id.hex}"
     )
-    profile.mkdir(mode=0o700, parents=True)
     published = False
     service = None
     store: SessionStore | None = None
@@ -157,108 +147,74 @@ def human_signin(
         if store.root.resolve() != root.resolve():
             raise RuntimeError("sign-in and reader must use the same user state root")
         expected_generation = store.current_generation(provider_key, account_key)
-        with sync_playwright() as playwright:
-            context = playwright.chromium.launch_persistent_context(
-                profile,
-                headless=False,
-                env={**browser_environment(window.env())},
-                no_viewport=True,
-                locale=auth.launch.locale,
-                timezone_id=auth.launch.timezone_id,
-                service_workers="block",
-                args=[
-                    *LAUNCH_ARGS,
-                    "--window-position=0,0",
-                    "--disable-dev-shm-usage",
-                    "--host-resolver-rules="
-                    + host_resolver_rules(resource_hosts, proxy_hosts()),
-                ],
-            )
-            owned_process = None
-            try:
-                owned_process = OwnedBrowserProcess.capture(profile)
-                harden_sync(context)
-
-                def route(request_route):
-                    request = request_route.request
-                    hosts = page_hosts if top_level(request) else resource_hosts
-                    if allowed(request.url, hosts):
-                        request_route.continue_()
-                    else:
-                        request_route.abort()
-
-                context.route("**/*", route)
-                if configure_context is not None:
-                    configure_context(context, window)
-                page = context.pages[0] if context.pages else context.new_page()
-                responses: list[Any] = []
-
-                def observe(response):
-                    with suppress(Exception):
-                        if (
-                            response.request.is_navigation_request()
-                            and response.frame == page.main_frame
-                        ):
-                            status = getattr(response, "status", None)
-                            if type(status) is int and 300 <= status < 400:
-                                return
-                            responses[:] = [response]
-
-                page.on("response", observe)
-                page.goto(
-                    str(auth.login_url), wait_until="domcontentloaded", timeout=45000
+        with leases.profile(profile):
+            if not controls.current(provider_key, account_key, revision):
+                raise ValueError("sign-in target has been replaced or disconnected")
+            profile.mkdir(mode=0o700, parents=True)
+            with sync_playwright() as playwright:
+                context = playwright.chromium.launch_persistent_context(
+                    profile,
+                    headless=False,
+                    env={**browser_environment(window.env())},
+                    no_viewport=True,
+                    locale=auth.launch.locale,
+                    timezone_id=auth.launch.timezone_id,
+                    service_workers="block",
+                    args=[
+                        *LAUNCH_ARGS,
+                        "--window-position=0,0",
+                        "--disable-dev-shm-usage",
+                        "--host-resolver-rules="
+                        + host_resolver_rules(resource_hosts, proxy_hosts()),
+                    ],
                 )
-                window.waiting(urlsplit(page.url).hostname or "")
-                verifying = False
-                while (
-                    not window.cancelled.is_set() and time.monotonic() < window.deadline
-                ):
-                    try:
-                        now = datetime.now(UTC)
-                        current_url = page.url
-                        current = urlsplit(current_url)
-                        window.at(current.hostname or "")
+                owned_process = None
+                try:
+                    owned_process = OwnedBrowserProcess.capture(profile)
+                    harden_sync(context)
+
+                    def route(request_route):
+                        request = request_route.request
+                        hosts = page_hosts if top_level(request) else resource_hosts
+                        if allowed(request.url, hosts):
+                            request_route.continue_()
+                        else:
+                            request_route.abort()
+
+                    context.route("**/*", route)
+                    if configure_context is not None:
+                        configure_context(context, window)
+                    page = context.pages[0] if context.pages else context.new_page()
+                    responses: list[Any] = []
+
+                    def observe(response):
+                        with suppress(Exception):
+                            if (
+                                response.request.is_navigation_request()
+                                and response.frame == page.main_frame
+                            ):
+                                status = getattr(response, "status", None)
+                                if type(status) is int and 300 <= status < 400:
+                                    return
+                                responses[:] = [response]
+
+                    page.on("response", observe)
+                    page.goto(
+                        str(auth.login_url),
+                        wait_until="domcontentloaded",
+                        timeout=45000,
+                    )
+                    window.waiting(urlsplit(page.url).hostname or "")
+                    verifying = False
+                    while (
+                        not window.cancelled.is_set()
+                        and time.monotonic() < window.deadline
+                    ):
                         try:
-                            cookies = normalize_browser_cookie_export(
-                                context.cookies(),
-                                allowed_domains=recipe.allowed_cookie_domains,
-                                now=now,
-                            )
-                        except SessionCookiesMissing:
-                            verifying = False
-                            page.wait_for_timeout(500)
-                            continue
-                        has_session_cookie = _has_session_cookie(
-                            provider_key,
-                            cookies,
-                            prefixes=session.session_cookie_name_prefixes,
-                            allowed_domains=recipe.allowed_cookie_domains,
-                        )
-                        login = urlsplit(str(auth.login_url))
-                        on_auth_or_outside = (
-                            current.hostname not in spec.identity.allowed_hosts
-                            or (
-                                current.hostname == login.hostname
-                                and current.path.rstrip("/") == login.path.rstrip("/")
-                            )
-                            or any(
-                                current.path.startswith(prefix)
-                                for prefix in auth.auth_path_prefixes
-                            )
-                        )
-                        if on_auth_or_outside or not has_session_cookie:
-                            verifying = False
-                            page.wait_for_timeout(500)
-                            continue
-                        if not verifying:
-                            responses.clear()
-                            page.goto(
-                                recipe.verification_url,
-                                wait_until="domcontentloaded",
-                                timeout=45000,
-                            )
-                            verifying = True
+                            now = datetime.now(UTC)
                             current_url = page.url
+                            current = urlsplit(current_url)
+                            window.at(current.hostname or "")
                             try:
                                 cookies = normalize_browser_cookie_export(
                                     context.cookies(),
@@ -275,59 +231,105 @@ def human_signin(
                                 prefixes=session.session_cookie_name_prefixes,
                                 allowed_domains=recipe.allowed_cookie_domains,
                             )
-                            if not has_session_cookie:
+                            login = urlsplit(str(auth.login_url))
+                            on_auth_or_outside = (
+                                current.hostname not in spec.identity.allowed_hosts
+                                or (
+                                    current.hostname == login.hostname
+                                    and current.path.rstrip("/")
+                                    == login.path.rstrip("/")
+                                )
+                                or any(
+                                    current.path.startswith(prefix)
+                                    for prefix in auth.auth_path_prefixes
+                                )
+                            )
+                            if on_auth_or_outside or not has_session_cookie:
                                 verifying = False
                                 page.wait_for_timeout(500)
                                 continue
-                        if responses:
-                            response = responses[-1]
-                            if _same_document(
-                                getattr(response, "url", ""), current_url
-                            ):
-                                from .browser_retrieval import (
-                                    read_bounded_page_content,
+                            if not verifying:
+                                responses.clear()
+                                page.goto(
+                                    recipe.verification_url,
+                                    wait_until="domcontentloaded",
+                                    timeout=45000,
                                 )
-
-                                proof = RawFetch(
-                                    requested_url=HttpUrl(recipe.verification_url),
-                                    final_url=HttpUrl(current_url),
-                                    http_status=response.status,
-                                    content_type=response.headers.get("content-type"),
-                                    retrieved_at=now,
-                                    session_cookie_present=has_session_cookie,
-                                    serving_transport="browser",
-                                    raw_html=read_bounded_page_content(page),
-                                )
-                                verification = recipe.verify_fetch(proof)
-                                if verification.verified:
-                                    window.saving()
-                                    candidate = SessionArtifact(
-                                        schema_version=2,
-                                        browser_profile_id=profile_id,
-                                        generation_id=uuid4(),
-                                        provider=provider_key,
-                                        account_key=account_key,
-                                        created_at=now,
-                                        verified_at=verification.verified_at,
-                                        cookies=cookies,
-                                        user_agent=page.evaluate("navigator.userAgent"),
+                                verifying = True
+                                current_url = page.url
+                                try:
+                                    cookies = normalize_browser_cookie_export(
+                                        context.cookies(),
+                                        allowed_domains=recipe.allowed_cookie_domains,
+                                        now=now,
                                     )
-                                    break
-                        page.wait_for_timeout(500)
-                    except (ProviderTransportError, ValueError, PlaywrightError):
-                        is_closed = getattr(page, "is_closed", None)
-                        if callable(is_closed) and is_closed():
-                            break
-                        with suppress(PlaywrightError):
+                                except SessionCookiesMissing:
+                                    verifying = False
+                                    page.wait_for_timeout(500)
+                                    continue
+                                has_session_cookie = _has_session_cookie(
+                                    provider_key,
+                                    cookies,
+                                    prefixes=session.session_cookie_name_prefixes,
+                                    allowed_domains=recipe.allowed_cookie_domains,
+                                )
+                                if not has_session_cookie:
+                                    verifying = False
+                                    page.wait_for_timeout(500)
+                                    continue
+                            if responses:
+                                response = responses[-1]
+                                if _same_document(
+                                    getattr(response, "url", ""), current_url
+                                ):
+                                    from .browser_retrieval import (
+                                        read_bounded_page_content,
+                                    )
+
+                                    proof = RawFetch(
+                                        requested_url=HttpUrl(recipe.verification_url),
+                                        final_url=HttpUrl(current_url),
+                                        http_status=response.status,
+                                        content_type=response.headers.get(
+                                            "content-type"
+                                        ),
+                                        retrieved_at=now,
+                                        session_cookie_present=has_session_cookie,
+                                        serving_transport="browser",
+                                        raw_html=read_bounded_page_content(page),
+                                    )
+                                    verification = recipe.verify_fetch(proof)
+                                    if verification.verified:
+                                        window.saving()
+                                        candidate = SessionArtifact(
+                                            schema_version=2,
+                                            browser_profile_id=profile_id,
+                                            generation_id=uuid4(),
+                                            provider=provider_key,
+                                            account_key=account_key,
+                                            created_at=now,
+                                            verified_at=verification.verified_at,
+                                            cookies=cookies,
+                                            user_agent=page.evaluate(
+                                                "navigator.userAgent"
+                                            ),
+                                        )
+                                        break
                             page.wait_for_timeout(500)
-                        continue
-            finally:
-                close_owned_browser(
-                    context,
-                    playwright,
-                    owned_process,
-                    primary_failure=candidate is None,
-                )
+                        except (ProviderTransportError, ValueError, PlaywrightError):
+                            is_closed = getattr(page, "is_closed", None)
+                            if callable(is_closed) and is_closed():
+                                break
+                            with suppress(PlaywrightError):
+                                page.wait_for_timeout(500)
+                            continue
+                finally:
+                    close_owned_browser(
+                        context,
+                        playwright,
+                        owned_process,
+                        primary_failure=candidate is None,
+                    )
         if candidate is not None and proof is not None:
             service_closed = True
             service.close()
@@ -362,8 +364,13 @@ def human_signin(
                         # If the committed session cannot be verified, avoid
                         # deleting a profile that publication may have adopted.
                         keep_profile = candidate is not None
-                if not keep_profile:
-                    shutil.rmtree(profile, ignore_errors=True)
+                if not keep_profile and (profile.exists() or profile.is_symlink()):
+                    with (
+                        suppress(LeaseBusyError, OSError),
+                        leases.profile(profile, timeout_seconds=1),
+                    ):
+                        if profile.exists() and not profile.is_symlink():
+                            shutil.rmtree(profile, ignore_errors=True)
 
 
 def build_signin_app(*, runner: Callable | None = None, users_path: Path | None = None):

@@ -45,8 +45,11 @@ from ..login import LoginInfrastructureError, credential_filler
 from ..models import FrozenModel, MintOutcome, PortableCookie, RawFetch, SessionArtifact
 from ..provider_config import ProviderSpec, load_provider_spec, validate_auth_surface
 from ..session_cookies import (
+    NYT_SESSION_COOKIE_NAME,
     SessionCookieFormatError,
     SessionCookiesMissing,
+    has_provider_session_cookie,
+    is_nyt_session_cookie_name,
     normalize_browser_cookie_export,
 )
 from ..timing import TimingStep, timing_step
@@ -58,7 +61,7 @@ from ..timing import TimingStep, timing_step
 # nyt-s-present=0 — and because NYT is metered, an anonymous browser can also
 # render a complete article. Together those would form a path from a logged-out
 # page load to a certified paid session. Match the authority cookie exactly.
-_SESSION_COOKIE_NAME = "nyt-s"
+_SESSION_COOKIE_NAME = NYT_SESSION_COOKIE_NAME
 
 
 class NYTLoginObservation(FrozenModel):
@@ -559,15 +562,10 @@ class NYTAcquisitionAdapter:
         )
 
     def _has_provider_cookie(self, cookies: Sequence[Mapping[str, object]]) -> bool:
-        return any(
-            (host := str(cookie.get("domain", "")).lower().lstrip("."))
-            and any(
-                host == domain or host.endswith(f".{domain}")
-                for domain in self._cookie_domains
-            )
-            and str(cookie.get("name", "")).lower() == _SESSION_COOKIE_NAME
-            and bool(str(cookie.get("value", "")))
-            for cookie in cookies
+        return has_provider_session_cookie(
+            "nyt",
+            cookies,
+            allowed_domains=self._cookie_domains,
         )
 
     def _now(self) -> datetime:
@@ -578,7 +576,7 @@ class NYTAcquisitionAdapter:
 
 
 def _is_session_cookie(cookie: PortableCookie) -> bool:
-    return cookie.name.lower() == _SESSION_COOKIE_NAME and bool(cookie.value)
+    return is_nyt_session_cookie_name(cookie.name) and bool(cookie.value)
 
 
 def _failure(

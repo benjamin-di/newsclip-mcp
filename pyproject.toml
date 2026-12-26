@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "newsclip"
-version = "2.6.13"
+version = "2.7.0"
 description = "Search news, read full articles with your subscriptions and keep a searchable archive via MCP, CLI or Python"
 keywords = [
   "news",
@@ -90,6 +90,19 @@ markers = [
 [tool.mypy]
 python_version = "3.12"
 ignore_missing_imports = true
+check_untyped_defs = true
+
+[[tool.mypy.overrides]]
+module = [
+  "newsclip.tenancy",
+  "newsclip.connection_controls",
+  "newsclip.subscription_access",
+  "newsclip.subscription_routing",
+  "newsclip.connections",
+  "newsclip.standalone",
+  "newsclip.archive",
+]
+disallow_untyped_defs = true
 
 [[tool.mypy.overrides]]
 module = "newsclip.runtime_projection"

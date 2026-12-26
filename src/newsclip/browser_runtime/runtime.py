@@ -181,6 +181,40 @@ class PatchrightMintContext:
         self._attempt: _AttemptState | None = None
         self._profile_state = profile_state
         self._display = display
+        self._operation_deadline: tuple[float, Callable[[], float]] | None = None
+
+    def remaining_budget_seconds(self) -> float | None:
+        """Return remaining seconds on the active operation deadline, if any."""
+
+        if self._operation_deadline is None:
+            return None
+        deadline, clock = self._operation_deadline
+        return deadline - clock()
+
+    @contextmanager
+    def operation_deadline(
+        self,
+        deadline: float,
+        *,
+        clock: Callable[[], float] = time.monotonic,
+    ) -> Iterator[PatchrightMintContext]:
+        """Bind this browser context to a monotonic operation deadline."""
+
+        if not math.isfinite(deadline):
+            raise ValueError("operation deadline must be finite")
+        previous = self._operation_deadline
+        if previous is not None:
+            prev_deadline, prev_clock = previous
+            if prev_deadline - prev_clock() <= deadline - clock():
+                self._operation_deadline = previous
+            else:
+                self._operation_deadline = (deadline, clock)
+        else:
+            self._operation_deadline = (deadline, clock)
+        try:
+            yield self
+        finally:
+            self._operation_deadline = previous
 
     @contextmanager
     def attempt(
@@ -189,6 +223,8 @@ class PatchrightMintContext:
         purpose: AttemptPurpose | str,
         *,
         profile_scope: Literal["public", "account", "unknown"] = "unknown",
+        deadline: float | None = None,
+        clock: Callable[[], float] = time.monotonic,
     ) -> Iterator[PatchrightMintContext]:
         """Correlate closed semantic evidence for one provider browser attempt."""
 
@@ -220,7 +256,11 @@ class PatchrightMintContext:
                 raise BrowserRuntimeError(
                     InfrastructureCategory.DIAGNOSTIC_WRITE_FAILED
                 )
-            yield self
+            if deadline is not None:
+                with self.operation_deadline(deadline, clock=clock):
+                    yield self
+            else:
+                yield self
         except BaseException as error:
             outcome = (
                 AttemptOutcome.TIMEOUT
@@ -606,6 +646,7 @@ class PatchrightMintContext:
             display=self._display,
         )
         sibling._attempt = self._attempt
+        sibling._operation_deadline = self._operation_deadline
         return sibling
 
     def fill(
@@ -877,16 +918,19 @@ class PatchrightMintContext:
         if self._trace is None or not 1 <= round_index <= 8:
             return
         provider = self._attempt.provider if self._attempt is not None else None
+        attempt_id = self._attempt.attempt_id if self._attempt is not None else None
         self._trace.try_write_unique_screenshot(
             f"hcaptcha-{round_index}-before",
             before,
             provider=provider,
+            attempt_id=attempt_id,
         )
         if after is not None:
             self._trace.try_write_unique_screenshot(
                 f"hcaptcha-{round_index}-after",
                 after,
                 provider=provider,
+                attempt_id=attempt_id,
             )
 
     def record_hcaptcha_checkpoint(
@@ -1014,7 +1058,10 @@ class PatchrightMintContext:
                 status_class=HttpStatusClass(status_class),
             )
         except Exception:
-            self._trace.note_diagnostic_loss("event_write")
+            self._trace.note_diagnostic_loss(
+                "event_write",
+                provider=self._attempt.provider if self._attempt is not None else None,
+            )
             return
         self._record(event)
 
@@ -1189,22 +1236,49 @@ class PatchrightMintContext:
             self._dispatch_action(BrowserOperation.SUPPRESS_PASSKEYS, configure)
         )
 
+    def _active_budget_seconds(self) -> float | None:
+        from ..challenge_resolver import remaining_challenge_budget
+
+        return remaining_challenge_budget(self)
+
     def evaluate(self, expression: str) -> object:
         self.last_operation = BrowserOperation.EVALUATE
+        last_error: Exception | None = None
         for attempt, delay_ms in enumerate(
             _OBSERVATIONAL_EVALUATE_DELAYS_MS,
             start=1,
         ):
             if delay_ms:
-                self.page.wait_for_timeout(delay_ms)
+                remaining = self._active_budget_seconds()
+                if remaining is not None:
+                    if remaining * 1000.0 <= float(delay_ms):
+                        if last_error is not None:
+                            raise last_error
+                        raise TimeoutError("browser operation budget exhausted")
+                    self.page.wait_for_timeout(delay_ms)
+                    after_wait = self._active_budget_seconds()
+                    if after_wait is not None and after_wait <= 0:
+                        if last_error is not None:
+                            raise last_error
+                        raise TimeoutError("browser operation budget exhausted")
+                else:
+                    self.page.wait_for_timeout(delay_ms)
+            else:
+                remaining = self._active_budget_seconds()
+                if remaining is not None and remaining <= 0:
+                    raise TimeoutError("browser operation budget exhausted")
             try:
                 return self.page.evaluate(expression)
             except Exception as error:
+                last_error = error
                 if (
                     attempt == len(_OBSERVATIONAL_EVALUATE_DELAYS_MS)
                     or _failure_category(error)
                     is not BrowserFailureCategory.CONTEXT_REPLACED
                 ):
+                    raise
+                remaining = self._active_budget_seconds()
+                if remaining is not None and remaining <= 0:
                     raise
         raise AssertionError("evaluate retry loop exhausted")  # pragma: no cover
 
@@ -1276,6 +1350,20 @@ class PatchrightMintContext:
         if self._trace is None:
             return False
         provider = self._attempt.provider if self._attempt is not None else None
+        effective_timeout_ms = int(timeout_ms)
+        if not label.endswith("failure"):
+            remaining = self._active_budget_seconds()
+            if remaining is not None:
+                effective_timeout_ms = int(min(effective_timeout_ms, remaining * 1000))
+        if effective_timeout_ms <= 0:
+            self._trace.record_artifact(
+                label,
+                omission=ArtifactOmission.CAPTURE_FAILED,
+                provider=provider,
+                attempt_id=self._attempt.attempt_id if self._attempt else None,
+                terminal=label.endswith("failure") or label == "paid-proof",
+            )
+            return False
         omission = ArtifactOmission.CAPTURE_FAILED
         try:
             is_closed = getattr(self.page, "is_closed", None)
@@ -1284,7 +1372,7 @@ class PatchrightMintContext:
                 raise RuntimeError("diagnostic page unavailable")
             screenshot = self.page.screenshot(
                 full_page=False,
-                timeout=timeout_ms,
+                timeout=effective_timeout_ms,
             )
         except Exception:
             self._trace.record_artifact(
@@ -1865,6 +1953,11 @@ class PatchrightRuntime:
     ) -> None:
         if self._trace is None:
             return
+        provider = (
+            browser._attempt.provider
+            if browser is not None and browser._attempt is not None
+            else None
+        )
         try:
             event = BrowserFailedEvent(
                 browser_mode=browser_mode,
@@ -1882,9 +1975,9 @@ class PatchrightRuntime:
                 category=_failure_category(error),
             )
         except Exception:
-            self._trace.note_diagnostic_loss("event_write")
+            self._trace.note_diagnostic_loss("event_write", provider=provider)
             return
-        self._trace.try_write(event)
+        self._trace.try_write(event, provider=provider)
 
     def _launch(
         self,

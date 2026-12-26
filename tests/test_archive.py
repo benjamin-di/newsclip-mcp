@@ -1686,3 +1686,673 @@ def test_readonly_snapshot_publishes_delete_mode_group_readable_copy(
     finally:
         os.chmod(ro_dir, 0o750)
         os.chmod(ro_path, 0o640)
+
+
+def test_readonly_snapshot_exports_accepted_only_without_rejected_raw_html(
+    tmp_path: Path,
+) -> None:
+    import os
+
+    live_path = tmp_path / "live" / "archive.sqlite3"
+    ro_dir = tmp_path / "shared-ro"
+    ro_path = ro_dir / "archive.sqlite3"
+    store = _store(live_path, readonly_export_path=ro_path)
+
+    # 1) Save an accepted FULL article.
+    article, fetch, assessment, extraction = _accepted()
+    store.save("ft", article, fetch, assessment, extraction)
+
+    # 2) Save a rejected paywall/auth fetch containing a sensitive marker.
+    sensitive_marker = b"SENSITIVE_REJECTED_AUTH_WALL_MARKER_9f8a7b6c"
+    rejected_url = "https://www.ft.com/content/22222222-2222-4222-8222-222222222222"
+    rejected_html = (
+        b"<html><body><h1>Sign in to continue</h1><p>"
+        + sensitive_marker
+        + b"</p></body></html>"
+    )
+    rejected_fetch = RawFetch(
+        requested_url=rejected_url,
+        final_url=rejected_url,
+        http_status=403,
+        content_type="text/html; charset=utf-8",
+        retrieved_at=NOW + timedelta(minutes=5),
+        session_cookie_present=False,
+        raw_html=rejected_html,
+    )
+    rejected_extraction = ExtractedArticle(
+        body_markdown="Sign in to continue",
+        metadata={},
+        word_count=4,
+    )
+    rejected_assessment = assessment.model_copy(
+        update={
+            "provider_article_id": "22222222-2222-4222-8222-222222222222",
+            "canonical_url": None,
+            "access_state": AccessState.AUTH_REQUIRED,
+            "identity_match": False,
+            "session_cookie_present": False,
+            "reason": "auth_required_test_fixture",
+        }
+    )
+    assert (
+        store.save("ft", None, rejected_fetch, rejected_assessment, rejected_extraction)
+        is None
+    )
+
+    # Live archive retains both fetches as private evidence.
+    with sqlite3.connect(live_path) as live_conn:
+        assert live_conn.execute("SELECT count(*) FROM fetches").fetchone()[0] == 2
+
+    # Explicitly publish readonly snapshot and verify DELETE-mode header.
+    published = store.publish_readonly_snapshot()
+    assert published == ro_path
+    exported_bytes = ro_path.read_bytes()
+    assert exported_bytes[18:20] == b"\x01\x01"
+    assert sensitive_marker not in exported_bytes
+    assert gzip.compress(rejected_html, mtime=0) not in exported_bytes
+    assert not Path(f"{ro_path}-wal").exists()
+    assert not Path(f"{ro_path}-shm").exists()
+
+    # Mount read-only (0555 dir / 0444 file) and run the exact consumer queries.
+    os.chmod(ro_path, 0o444)
+    os.chmod(ro_dir, 0o555)
+    try:
+        conn = sqlite3.connect(ro_path.resolve().as_uri() + "?mode=ro", uri=True)
+        conn.row_factory = sqlite3.Row
+        try:
+            conn.execute("PRAGMA query_only=ON")
+            assert conn.execute("PRAGMA journal_mode").fetchone()[0].lower() == "delete"
+
+            tables = {
+                str(row[0])
+                for row in conn.execute(
+                    "SELECT name FROM sqlite_master WHERE type IN ('table', 'view')"
+                ).fetchall()
+            }
+            assert {"articles", "extractions", "fetches", "article_fts"}.issubset(
+                tables
+            )
+            assert "extraction_assessments" not in tables
+
+            fetch_columns = {
+                str(row[1])
+                for row in conn.execute("PRAGMA table_info(fetches)").fetchall()
+            }
+            assert fetch_columns == {
+                "id",
+                "provider",
+                "provider_article_id",
+                "article_id",
+                "final_url",
+                "retrieved_at",
+            }
+            assert "raw_html_gzip" not in fetch_columns
+            assert "requested_url" not in fetch_columns
+            assert "assessment_json" not in fetch_columns
+            assert "session_cookie_present" not in fetch_columns
+
+            # Only the accepted article's fetch and extraction are exported.
+            assert conn.execute("SELECT count(*) FROM fetches").fetchone()[0] == 1
+            assert conn.execute("SELECT count(*) FROM extractions").fetchone()[0] == 1
+            assert conn.execute("SELECT count(*) FROM articles").fetchone()[0] == 1
+
+            # Consumer query 1: FTS5 search join.
+            fts_rows = conn.execute(
+                """
+                SELECT
+                    a.id, a.provider, a.canonical_url, a.headline,
+                    a.authors_json, a.published, a.section,
+                    e.word_count, e.body_markdown,
+                    f.final_url, f.retrieved_at
+                FROM article_fts
+                JOIN articles a ON a.id = article_fts.article_id
+                JOIN extractions e ON e.id = a.current_extraction_id
+                JOIN fetches f ON f.id = e.fetch_id
+                WHERE article_fts MATCH ?
+                ORDER BY COALESCE(NULLIF(a.published, ''), f.retrieved_at) DESC, a.id
+                LIMIT 10
+                """,
+                ('"capital"',),
+            ).fetchall()
+            assert [row["id"] for row in fts_rows] == [article.id]
+
+            # Consumer query 2: lookup by article_id.
+            by_id = conn.execute(
+                """
+                SELECT
+                    a.id, a.provider, a.canonical_url, a.headline,
+                    a.authors_json, a.published, a.section,
+                    e.word_count, e.body_markdown,
+                    f.final_url, f.retrieved_at
+                FROM articles a
+                JOIN extractions e ON e.id = a.current_extraction_id
+                JOIN fetches f ON f.id = e.fetch_id
+                WHERE a.id = ?
+                """,
+                (article.id,),
+            ).fetchone()
+            assert by_id is not None
+            assert by_id["headline"] == article.headline
+            assert by_id["body_markdown"] == article.body_markdown
+
+            # Consumer query 3: lookup by canonical_url / final_url.
+            by_url = conn.execute(
+                """
+                SELECT
+                    a.id, a.provider, a.canonical_url, a.headline,
+                    a.authors_json, a.published, a.section,
+                    e.word_count, e.body_markdown,
+                    f.final_url, f.retrieved_at
+                FROM articles a
+                JOIN extractions e ON e.id = a.current_extraction_id
+                JOIN fetches f ON f.id = e.fetch_id
+                WHERE a.canonical_url IN (?) OR f.final_url IN (?)
+                """,
+                (str(article.canonical_url), str(fetch.final_url)),
+            ).fetchall()
+            assert [row["id"] for row in by_url] == [article.id]
+        finally:
+            conn.close()
+    finally:
+        os.chmod(ro_dir, 0o750)
+        os.chmod(ro_path, 0o640)
+
+
+def test_backup_uses_delete_mode_and_restores_from_readonly_directory(
+    tmp_path: Path,
+) -> None:
+    import os
+
+    live_path = tmp_path / "live" / "archive.sqlite3"
+    backup_dir = tmp_path / "readonly-backup"
+    backup_path = backup_dir / "archive.sqlite3"
+
+    store = _store(live_path)
+    article, fetch, assessment, extraction = _accepted()
+    store.save("ft", article, fetch, assessment, extraction)
+
+    store.backup(backup_path)
+    assert backup_path.read_bytes()[18:20] == b"\x01\x01"
+    assert not Path(f"{backup_path}-wal").exists()
+    assert not Path(f"{backup_path}-shm").exists()
+
+    # Corrupt live target and plant stale WAL/SHM sidecars, then restore from
+    # a 0555 directory / 0444 backup file.
+    live_path.write_bytes(b"corrupt-archive-payload" * 32)
+    Path(f"{live_path}-wal").write_bytes(b"corrupt-wal")
+    Path(f"{live_path}-shm").write_bytes(b"corrupt-shm")
+
+    os.chmod(backup_path, 0o444)
+    os.chmod(backup_dir, 0o555)
+    try:
+        integrity = ArchiveStore.restore_file(live_path, backup_path)
+        assert integrity.ok is True
+        assert _store(live_path).get(article.id) == article
+    finally:
+        os.chmod(backup_dir, 0o700)
+        os.chmod(backup_path, 0o600)
+
+
+def test_restore_file_and_cli_archive_restore_refresh_readonly_snapshot(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from typer.testing import CliRunner
+
+    from newsclip.cli import app
+
+    data_home = tmp_path / "data-home"
+    live_path = data_home / "archive.sqlite3"
+    ro_path = tmp_path / "shared-ro" / "archive.sqlite3"
+    backup_path = tmp_path / "backup" / "archive.sqlite3"
+
+    # Build archive with revision 1, take a backup, then mutate to revision 2.
+    store = _store(live_path, readonly_export_path=ro_path)
+    article_v1, fetch_v1, assessment_v1, extraction_v1 = _accepted()
+    store.save("ft", article_v1, fetch_v1, assessment_v1, extraction_v1)
+    store.backup(backup_path)
+
+    reextracting = ArchiveStore(
+        live_path,
+        registry=ProviderRegistry((OfflineOnlyFTProvider(),)),
+        extractor=ChangedOutputExtractor(
+            f"{TrafilaturaExtractor().version}.fixture-v2"
+        ),
+        readonly_export_path=ro_path,
+    )
+    current_body_sql = (
+        "SELECT e.body_markdown FROM articles a "
+        "JOIN extractions e ON e.id = a.current_extraction_id"
+    )
+    article_v2 = reextracting.reextract(article_v1.id)
+    assert "VERSIONED_OUTPUT_SENTINEL" in article_v2.body_markdown
+    with sqlite3.connect(ro_path) as conn:
+        assert (
+            "VERSIONED_OUTPUT_SENTINEL" in conn.execute(current_body_sql).fetchone()[0]
+        )
+
+    # 1) ArchiveStore.restore_file(..., readonly_export_path=ro_path) refreshes ro_path.
+    integrity = ArchiveStore.restore_file(
+        live_path, backup_path, readonly_export_path=ro_path
+    )
+    assert integrity.ok is True
+    with sqlite3.connect(ro_path) as conn:
+        body_after_api = conn.execute(current_body_sql).fetchone()[0]
+    assert body_after_api == article_v1.body_markdown
+    assert "VERSIONED_OUTPUT_SENTINEL" not in body_after_api
+
+    # 2) Mutate back to revision 2, then run CLI `archive-restore` with shared env.
+    reextracting.reextract(article_v1.id)
+    with sqlite3.connect(ro_path) as conn:
+        assert (
+            "VERSIONED_OUTPUT_SENTINEL" in conn.execute(current_body_sql).fetchone()[0]
+        )
+
+    monkeypatch.setenv("NEWSCLIP_DATA_HOME", str(data_home))
+    monkeypatch.setenv("NEWSCLIP_SHARED_ARCHIVE", "1")
+    monkeypatch.setenv("NEWSCLIP_SHARED_ARCHIVE_READONLY_PATH", str(ro_path))
+    result = CliRunner().invoke(app, ["archive-restore", str(backup_path), "--json"])
+    assert result.exit_code == 0, result.output
+
+    with sqlite3.connect(ro_path) as conn:
+        body_after_cli = conn.execute(current_body_sql).fetchone()[0]
+    assert body_after_cli == article_v1.body_markdown
+    assert "VERSIONED_OUTPUT_SENTINEL" not in body_after_cli
+
+
+def test_readonly_snapshot_excludes_non_promotable_current_revision(
+    tmp_path: Path,
+) -> None:
+    live_path = tmp_path / "live" / "archive.sqlite3"
+    ro_path = tmp_path / "shared-ro" / "archive.sqlite3"
+    store = _store(live_path, readonly_export_path=ro_path)
+    article, fetch, assessment, extraction = _accepted()
+    store.save("ft", article, fetch, assessment, extraction)
+
+    # Demote the current extraction's immutable assessment to non-promotable
+    # (simulating a legacy/reassessed non-FULL revision).
+    demoted = assessment.model_copy(
+        update={
+            "access_state": AccessState.TEASER,
+            "reason": "reassessed_teaser",
+        }
+    )
+    with sqlite3.connect(live_path) as conn:
+        conn.execute(
+            "UPDATE extraction_assessments SET assessment_json = ?",
+            (demoted.model_dump_json(),),
+        )
+        conn.commit()
+
+    store.publish_readonly_snapshot()
+
+    with sqlite3.connect(ro_path.as_uri() + "?mode=ro", uri=True) as conn:
+        assert conn.execute("SELECT COUNT(*) FROM articles").fetchone()[0] == 0
+        assert conn.execute("SELECT COUNT(*) FROM extractions").fetchone()[0] == 0
+        assert conn.execute("SELECT COUNT(*) FROM fetches").fetchone()[0] == 0
+        assert conn.execute("SELECT COUNT(*) FROM article_fts").fetchone()[0] == 0
+    assert store.integrity_check().ok is False
+    bad_backup = store.backup(tmp_path / "demoted-backup.sqlite3")
+    with pytest.raises(PersistenceError):
+        ArchiveStore.restore_file(
+            tmp_path / "restored-demoted.sqlite3",
+            bad_backup,
+            readonly_export_path=tmp_path / "restored-demoted-ro.sqlite3",
+        )
+
+
+def test_readonly_snapshot_excludes_mismatched_fetch_identity(
+    tmp_path: Path,
+) -> None:
+    from pydantic import HttpUrl
+
+    live_path = tmp_path / "live" / "archive.sqlite3"
+    ro_path = tmp_path / "shared-ro" / "archive.sqlite3"
+    store = _store(live_path, readonly_export_path=ro_path)
+    article, fetch, assessment, extraction = _accepted()
+    store.save("ft", article, fetch, assessment, extraction)
+
+    # Plant a second same-provider rejected fetch with a distinct article id and
+    # point the extraction at it (valid SQLite FKs, mismatched fetch identity).
+    other_url = "https://www.ft.com/content/99999999-9999-4999-8999-999999999999"
+    other_fetch = fetch.model_copy(
+        update={
+            "requested_url": HttpUrl(other_url),
+            "final_url": HttpUrl(other_url),
+            "raw_html": b"<html><body>rejected other fetch</body></html>",
+        }
+    )
+    other_assessment = ArticleAssessment(
+        access_state=AccessState.AUTH_REQUIRED,
+        provider_article_id="99999999-9999-4999-8999-999999999999",
+        canonical_url=HttpUrl(other_url),
+        identity_match=True,
+        word_count=3,
+        session_cookie_present=False,
+        reason="auth_required",
+    )
+    store.save("ft", None, other_fetch, other_assessment, extraction)
+
+    with sqlite3.connect(live_path) as conn:
+        bad_fetch_id = conn.execute(
+            "SELECT id FROM fetches WHERE final_url = ?", (other_url,)
+        ).fetchone()[0]
+        conn.execute(
+            "UPDATE extractions SET fetch_id = ?",
+            (bad_fetch_id,),
+        )
+        conn.commit()
+
+    store.publish_readonly_snapshot()
+
+    with sqlite3.connect(ro_path.as_uri() + "?mode=ro", uri=True) as conn:
+        assert conn.execute("SELECT COUNT(*) FROM articles").fetchone()[0] == 0
+        assert conn.execute("SELECT COUNT(*) FROM extractions").fetchone()[0] == 0
+        assert conn.execute("SELECT COUNT(*) FROM fetches").fetchone()[0] == 0
+        assert conn.execute("SELECT COUNT(*) FROM article_fts").fetchone()[0] == 0
+    assert store.integrity_check().ok is False
+    bad_backup = store.backup(tmp_path / "demoted-backup.sqlite3")
+    with pytest.raises(PersistenceError):
+        ArchiveStore.restore_file(
+            tmp_path / "restored-demoted.sqlite3",
+            bad_backup,
+            readonly_export_path=tmp_path / "restored-demoted-ro.sqlite3",
+        )
+
+
+def test_restore_recovers_legacy_wal_header_single_file_backup_on_readonly_mount(
+    tmp_path: Path,
+) -> None:
+    import os
+
+    live_path = tmp_path / "live" / "archive.sqlite3"
+    backup_dir = tmp_path / "legacy-readonly-backup"
+    backup_dir.mkdir(mode=0o700)
+    backup_path = backup_dir / "archive.sqlite3"
+
+    store = _store(live_path)
+    article, fetch, assessment, extraction = _accepted()
+    store.save("ft", article, fetch, assessment, extraction)
+
+    # Produce a quiescent single-file backup that still carries WAL header (2, 2)
+    # and no -wal/-shm sidecars, matching backups written prior to DELETE-mode fix.
+    with sqlite3.connect(live_path) as src, sqlite3.connect(backup_path) as dst:
+        src.backup(dst)
+    assert backup_path.read_bytes()[18:20] == b"\x02\x02"
+    assert not Path(f"{backup_path}-wal").exists()
+    assert not Path(f"{backup_path}-shm").exists()
+
+    live_path.write_bytes(b"corrupt-target" * 32)
+    os.chmod(backup_path, 0o444)
+    os.chmod(backup_dir, 0o555)
+    try:
+        integrity = ArchiveStore.restore_file(live_path, backup_path)
+        assert integrity.ok is True
+        assert _store(live_path).get(article.id) == article
+    finally:
+        os.chmod(backup_dir, 0o700)
+        os.chmod(backup_path, 0o600)
+
+
+def test_readonly_snapshot_preserves_diagnostic_reassessment_and_redacts_rejected_url(
+    tmp_path: Path,
+) -> None:
+    from pydantic import HttpUrl
+
+    # Case 1: Legitimate diagnostic reassessment of identical accepted fetch
+    # keeps integrity, backup/restore, and readonly snapshot consistent.
+    diag_live = tmp_path / "diag" / "archive.sqlite3"
+    diag_ro = tmp_path / "diag-ro" / "archive.sqlite3"
+    diag_store = _store(diag_live, readonly_export_path=diag_ro)
+    article, fetch, assessment, extraction = _accepted()
+    diag_store.save("ft", article, fetch, assessment, extraction)
+    diagnostic = assessment.model_copy(
+        update={
+            "access_state": AccessState.TEASER,
+            "identity_match": False,
+            "reason": "policy_reassessment_fixture",
+        }
+    )
+    diag_store.save("ft", None, fetch, diagnostic, extraction)
+    assert diag_store.integrity_check().ok is True
+    backup_path = diag_store.backup(tmp_path / "diag-backup.sqlite3")
+    restored_ro = tmp_path / "diag-restored-ro" / "archive.sqlite3"
+    restored = ArchiveStore.restore_file(
+        tmp_path / "diag-restored" / "archive.sqlite3",
+        backup_path,
+        readonly_export_path=restored_ro,
+    )
+    assert restored.ok is True
+    diag_store.publish_readonly_snapshot()
+    for snap in (diag_ro, restored_ro):
+        with sqlite3.connect(snap.as_uri() + "?mode=ro", uri=True) as conn:
+            assert conn.execute("SELECT COUNT(*) FROM articles").fetchone()[0] == 1
+            row = conn.execute("SELECT final_url FROM fetches").fetchone()
+            assert row == (str(article.canonical_url),)
+
+    # Case 2: Rejected login-redirect fetch for the same article with a later
+    # retrieval timestamp tampered into extractions.fetch_id must never leak
+    # its fetch ID, final_url, or retrieved_at into ro_path.
+    live_path = tmp_path / "live" / "archive.sqlite3"
+    ro_path = tmp_path / "shared-ro" / "archive.sqlite3"
+    store = _store(live_path, readonly_export_path=ro_path)
+    store.save("ft", article, fetch, assessment, extraction)
+
+    login_url = "https://accounts.ft.com/login?location=secret-redirect"
+    rejected_at = NOW + timedelta(days=10)
+    rejected_fetch = fetch.model_copy(
+        update={
+            "final_url": HttpUrl(login_url),
+            "retrieved_at": rejected_at,
+            "raw_html": b"<html><body>sign in required</body></html>",
+        }
+    )
+    rejected_assessment = ArticleAssessment(
+        access_state=AccessState.AUTH_REQUIRED,
+        provider_article_id=article.provider_article_id,
+        canonical_url=article.canonical_url,
+        identity_match=True,
+        word_count=3,
+        session_cookie_present=False,
+        reason="auth_required",
+    )
+    store.save("ft", None, rejected_fetch, rejected_assessment, extraction)
+
+    with sqlite3.connect(live_path) as conn:
+        rejected_fetch_id = conn.execute(
+            "SELECT id FROM fetches WHERE final_url = ?", (login_url,)
+        ).fetchone()[0]
+        extraction_created_at = conn.execute(
+            "SELECT created_at FROM extractions"
+        ).fetchone()[0]
+        assert rejected_fetch_id > 1
+        conn.execute(
+            "UPDATE extractions SET fetch_id = ?",
+            (rejected_fetch_id,),
+        )
+        conn.commit()
+
+    store.publish_readonly_snapshot()
+    with sqlite3.connect(ro_path.as_uri() + "?mode=ro", uri=True) as conn:
+        row = conn.execute("SELECT id, final_url, retrieved_at FROM fetches").fetchone()
+        assert row == (1, str(article.canonical_url), extraction_created_at)
+        assert row[0] != rejected_fetch_id
+        assert row[2] != rejected_at.isoformat()
+        ext_fetch_id = conn.execute("SELECT fetch_id FROM extractions").fetchone()[0]
+        assert ext_fetch_id == row[0]
+    raw_bytes = ro_path.read_bytes()
+    assert login_url.encode() not in raw_bytes
+    assert rejected_at.isoformat().encode() not in raw_bytes
+
+
+def test_restore_rejects_hot_rollback_journal_on_readonly_mount(
+    tmp_path: Path,
+) -> None:
+    import os
+    import subprocess
+    import sys
+
+    src_path = tmp_path / "origin" / "archive.sqlite3"
+    store = _store(src_path)
+    article, fetch, assessment, extraction = _accepted()
+    store.save("ft", article, fetch, assessment, extraction)
+
+    backup_dir = tmp_path / "ro-backup"
+    backup_dir.mkdir(mode=0o700)
+    backup_path = store.backup(backup_dir / "hot.sqlite3")
+
+    # Simulate a crashed writer leaving dirty uncommitted pages + hot -journal.
+    crash_script = (
+        "import os, sqlite3, sys\n"
+        "conn = sqlite3.connect(sys.argv[1])\n"
+        "conn.execute('PRAGMA journal_mode=DELETE')\n"
+        "conn.execute('PRAGMA cache_size=1')\n"
+        "conn.execute('BEGIN IMMEDIATE')\n"
+        "conn.execute(\"UPDATE articles SET headline = 'UNCOMMITTED'\")\n"
+        "conn.execute('CREATE TABLE _spill(x BLOB)')\n"
+        "for _ in range(32):\n"
+        "    conn.execute('INSERT INTO _spill VALUES (?)', (b'z' * 4096,))\n"
+        "os._exit(0)\n"
+    )
+    subprocess.run([sys.executable, "-c", crash_script, str(backup_path)], check=True)
+    journal_path = Path(f"{backup_path}-journal")
+    assert journal_path.exists()
+
+    target_path = tmp_path / "target" / "archive.sqlite3"
+    target_store = _store(target_path)
+    target_store.save("ft", article, fetch, assessment, extraction)
+    original_headline = target_store.get(article.id).headline
+
+    os.chmod(backup_path, 0o444)
+    os.chmod(journal_path, 0o444)
+    os.chmod(backup_dir, 0o555)
+    try:
+        with pytest.raises(PersistenceError, match="restore failed"):
+            ArchiveStore.restore_file(target_path, backup_path)
+    finally:
+        os.chmod(backup_dir, 0o700)
+        os.chmod(backup_path, 0o600)
+        os.chmod(journal_path, 0o600)
+
+    assert _store(target_path).get(article.id).headline == original_headline
+
+
+def test_restore_rejects_source_colliding_with_readonly_export_api_and_cli(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from typer.testing import CliRunner
+
+    from newsclip.cli import app
+    from newsclip.tenancy import archive_file_path
+
+    origin_path = tmp_path / "origin" / "archive.sqlite3"
+    origin_store = _store(origin_path)
+    article, fetch, assessment, extraction = _accepted()
+    origin_store.save("ft", article, fetch, assessment, extraction)
+    backup_path = origin_store.backup(tmp_path / "backup.sqlite3")
+    backup_bytes_before = backup_path.read_bytes()
+
+    target_path = tmp_path / "target" / "archive.sqlite3"
+    target_store = _store(
+        target_path, initialize=False, readonly_export_path=backup_path
+    )
+    with pytest.raises(PersistenceError, match="readonly archive export"):
+        target_store.restore(backup_path)
+    assert not target_path.exists()
+    assert backup_path.read_bytes() == backup_bytes_before
+
+    with pytest.raises(PersistenceError, match="readonly archive export"):
+        ArchiveStore.restore_file(
+            target_path, backup_path, readonly_export_path=backup_path
+        )
+    assert not target_path.exists()
+    assert backup_path.read_bytes() == backup_bytes_before
+
+    # Filesystem alias (hardlink/bind-mount inode with distinct resolved path)
+    import os
+
+    alias_backup = tmp_path / "alias" / "backup-link.sqlite3"
+    alias_backup.parent.mkdir()
+    os.link(backup_path, alias_backup)
+    assert alias_backup.samefile(backup_path)
+    assert alias_backup.resolve() != backup_path.resolve()
+
+    with pytest.raises(PersistenceError, match="readonly archive export"):
+        ArchiveStore.restore_file(
+            target_path, alias_backup, readonly_export_path=backup_path
+        )
+    assert not target_path.exists()
+    assert backup_path.read_bytes() == backup_bytes_before
+
+    data_home = tmp_path / "cli-data"
+    monkeypatch.setenv("NEWSCLIP_DATA_HOME", str(data_home))
+    monkeypatch.setenv("NEWSCLIP_SHARED_ARCHIVE", "1")
+    monkeypatch.setenv("NEWSCLIP_SHARED_ARCHIVE_READONLY_PATH", str(backup_path))
+    monkeypatch.delenv("NEWSCLIP_ARCHIVE_PATH", raising=False)
+    monkeypatch.delenv("NEWSCLIP_API_URL", raising=False)
+    monkeypatch.delenv("NEWSCLIP_REMOTE_URL", raising=False)
+    cli_target = archive_file_path()
+    assert not cli_target.exists()
+
+    for candidate in (backup_path, alias_backup):
+        result = CliRunner().invoke(app, ["archive-restore", str(candidate)])
+        assert result.exit_code == 6
+        assert "persistence operation failed" in result.output
+        assert not cli_target.exists()
+        assert backup_path.read_bytes() == backup_bytes_before
+        with sqlite3.connect(backup_path.as_uri() + "?mode=ro", uri=True) as conn:
+            assert conn.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION
+
+
+def test_readonly_export_and_restore_reject_archive_aliases_and_journal_sidecar(
+    tmp_path: Path,
+) -> None:
+    import os
+
+    live_dir = tmp_path / "live"
+    live_path = live_dir / "archive.sqlite3"
+    live_store = _store(live_path)
+    article, fetch, assessment, extraction = _accepted()
+    live_store.save("ft", article, fetch, assessment, extraction)
+
+    # Hardlink alias of the live archive DB must be rejected as readonly export.
+    alias_dir = tmp_path / "alias"
+    alias_dir.mkdir()
+    aliased_export = alias_dir / "exported.sqlite3"
+    os.link(live_path, aliased_export)
+    assert aliased_export.samefile(live_path)
+    assert aliased_export.resolve() != live_path.resolve()
+
+    with pytest.raises(PersistenceError, match="archive storage"):
+        _store(live_path, initialize=False, readonly_export_path=aliased_export)
+    with sqlite3.connect(live_path.as_uri() + "?mode=ro", uri=True) as conn:
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION
+
+    # Restoring from a backup named like the target's -journal sidecar must fail
+    # before unlink/cleanup destroys the backup (and backup itself rejects it).
+    journal_named_backup = live_dir / "archive.sqlite3-journal"
+    with pytest.raises(PersistenceError, match="archive storage"):
+        live_store.backup(journal_named_backup)
+    staged_backup = live_store.backup(tmp_path / "staged.sqlite3")
+    journal_named_backup.write_bytes(staged_backup.read_bytes())
+    backup_bytes_before = journal_named_backup.read_bytes()
+
+    with pytest.raises(PersistenceError, match="differ from archive"):
+        ArchiveStore.restore_file(live_path, journal_named_backup)
+    assert journal_named_backup.exists()
+    assert journal_named_backup.read_bytes() == backup_bytes_before
+
+    # Same protection when the backup collides with the readonly export -journal.
+    export_target = tmp_path / "export" / "readonly.sqlite3"
+    export_journal_backup = tmp_path / "export" / "readonly.sqlite3-journal"
+    export_journal_backup.parent.mkdir()
+    export_journal_backup.write_bytes(backup_bytes_before)
+
+    with pytest.raises(PersistenceError, match="readonly archive export"):
+        ArchiveStore.restore_file(
+            tmp_path / "fresh" / "archive.sqlite3",
+            export_journal_backup,
+            readonly_export_path=export_target,
+        )
+    assert export_journal_backup.exists()
+    assert export_journal_backup.read_bytes() == backup_bytes_before

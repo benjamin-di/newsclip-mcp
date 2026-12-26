@@ -3,7 +3,7 @@
   "name": "io.github.benjamin-di/newsclip-mcp",
   "title": "Newsclip MCP",
   "description": "Search 10 news sources, read with your subscriptions and keep a private article archive.",
-  "version": "2.6.13",
+  "version": "2.7.0",
   "repository": {
     "url": "https://github.com/benjamin-di/newsclip-mcp",
     "source": "github"
@@ -12,7 +12,7 @@
     {
       "registryType": "pypi",
       "identifier": "newsclip",
-      "version": "2.6.13",
+      "version": "2.7.0",
       "runtimeHint": "uvx",
       "transport": {
         "type": "stdio"

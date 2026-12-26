@@ -4,18 +4,17 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
-from typing import TYPE_CHECKING
-
-# Public compatibility imports; these checks do not read credentials.
-from .credential_readiness import (
-    check_credential_readiness as check_credential_readiness,
-)
-from .credential_readiness import (
-    vision_auth_available as vision_auth_available,
-)
+from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
     from patchright.sync_api import PlaywrightContextManager
+
+    from .credential_readiness import (
+        check_credential_readiness as check_credential_readiness,
+    )
+    from .credential_readiness import (
+        vision_auth_available as vision_auth_available,
+    )
 
 
 def sync_playwright() -> PlaywrightContextManager:
@@ -51,3 +50,22 @@ def native_input_available() -> bool:
         return ctypes.util.find_library("Xtst") is not None
     except Exception:  # noqa: BLE001 - absence is the only answer that matters
         return False
+
+
+def __getattr__(name: str) -> Any:
+    """Lazy compatibility re-exports without circular or eager credential imports."""
+
+    if name in {"check_credential_readiness", "vision_auth_available"}:
+        from . import credential_readiness
+
+        return getattr(credential_readiness, name)
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+__all__ = [
+    "browser_engine_available",
+    "check_credential_readiness",
+    "native_input_available",
+    "sync_playwright",
+    "vision_auth_available",
+]

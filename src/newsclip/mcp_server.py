@@ -20,6 +20,7 @@ import logging
 import os
 import threading
 from collections.abc import Callable
+from contextlib import AsyncExitStack, asynccontextmanager
 from datetime import datetime
 from pathlib import Path
 from typing import Annotated, Any, Literal
@@ -271,8 +272,12 @@ class WorkerDispatcher:
 
         return int(self._limiter.borrowed_tokens)
 
-    async def run(self, work: Callable[[], object]) -> object:
+    async def run[T](self, work: Callable[[], T]) -> T:
         return await to_thread.run_sync(work, limiter=self._limiter)
+
+
+class ServiceClosedError(RuntimeError):
+    """Raised when an MCP adapter is accessed after shutdown."""
 
 
 class NewsclipMcp:
@@ -287,6 +292,7 @@ class NewsclipMcp:
     ) -> None:
         self._service_factory = service_factory
         self._service: NewsclipService | None = None
+        self._closed = False
         self._service_lock = threading.Lock()
         self._dispatcher = dispatcher or WorkerDispatcher(capacity)
 
@@ -295,16 +301,28 @@ class NewsclipMcp:
         return self._dispatcher
 
     def _service_ready(self) -> NewsclipService:
-        if self._service is None:
-            with self._service_lock:
-                if self._service is None:
-                    self._service = self._service_factory()
-        return self._service
+        with self._service_lock:
+            if self._closed:
+                raise ServiceClosedError("MCP service is closed")
+            if self._service is None:
+                self._service = self._service_factory()
+            return self._service
 
     def prepare(self) -> None:
         """Eagerly prove that the remote service can initialize its state."""
 
         self._service_ready()
+
+    def close(self) -> None:
+        """Close the initialized service if any; never triggers lazy construction."""
+
+        with self._service_lock:
+            self._closed = True
+            service = self._service
+            if service is None:
+                return
+            self._service = None
+            service.close()
 
     async def _call(
         self, tool: str, work: Callable[[NewsclipService], object]
@@ -411,7 +429,11 @@ class NewsclipMcp:
 
         from mcp.types import ToolAnnotations
 
-        server = new_fastmcp(name, instructions=SERVER_INSTRUCTIONS)
+        server = new_fastmcp(
+            name,
+            instructions=SERVER_INSTRUCTIONS,
+            on_close=self.close,
+        )
 
         @server.tool(
             title="Search current news",
@@ -699,7 +721,12 @@ def _allowed_hosts() -> list[str]:
     ]
 
 
-def new_fastmcp(name: str, *, instructions: str):
+def new_fastmcp(
+    name: str,
+    *,
+    instructions: str,
+    on_close: Callable[[], None] | None = None,
+):
     """A FastMCP 4 server with the settings every Newsclip surface shares."""
 
     from fastmcp import FastMCP
@@ -707,10 +734,22 @@ def new_fastmcp(name: str, *, instructions: str):
     from .build_identity import BUILD
     from .log import runtime_logs, stamp_handlers
 
+    lifespan: Any
+    if on_close is None:
+        lifespan = runtime_logs
+    else:
+
+        @asynccontextmanager
+        async def lifespan(server_instance: Any):
+            async with AsyncExitStack() as stack:
+                await stack.enter_async_context(runtime_logs(server_instance))
+                stack.callback(on_close)
+                yield
+
     server = FastMCP(
         name,
         version=BUILD.version,
-        lifespan=runtime_logs,
+        lifespan=lifespan,
         instructions=instructions,
         # Product errors already return the stable {ok, category} envelope;
         # anything else is unexpected and must not leak its raw text.

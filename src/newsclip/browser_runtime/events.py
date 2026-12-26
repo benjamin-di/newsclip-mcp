@@ -10,7 +10,7 @@ import stat
 import tempfile
 import threading
 from collections.abc import Iterator
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -47,7 +47,22 @@ from ..browser_readiness import (
 from ..build_identity import DiagnosticIdentity, log_fields
 from ..challenge_resolver import ChallengeResolution
 from ..challenges import ChallengeAcceptanceSource, ChallengeMode
-from ..errors import TransportFailure
+from ..errors import TransportFailure as TransportFailure
+from ..http_events import (
+    HttpAttemptEvent as HttpAttemptEvent,
+)
+from ..http_events import (
+    HttpAttemptOutcome as HttpAttemptOutcome,
+)
+from ..http_events import (
+    HttpOperationRole as HttpOperationRole,
+)
+from ..http_events import (
+    HttpRetryReason as HttpRetryReason,
+)
+from ..http_events import (
+    HttpRouteMode as HttpRouteMode,
+)
 from ..models import AccessState, CaptureFailure, FrozenModel
 from ..visual_plans import VisualPlan
 
@@ -166,31 +181,6 @@ class HttpStatusClass(StrEnum):
     REDIRECTION = "redirection"
     CLIENT_ERROR = "client_error"
     SERVER_ERROR = "server_error"
-
-
-class HttpOperationRole(StrEnum):
-    SEARCH = "search"
-    FETCH = "fetch"
-    VERIFICATION = "verification"
-    OTHER = "other"
-
-
-class HttpRouteMode(StrEnum):
-    SHARED_AFFINITY = "shared_affinity"
-    OVERFLOW_EPHEMERAL = "overflow_ephemeral"
-    AUTHENTICATED_AFFINITY = "authenticated_affinity"
-
-
-class HttpRetryReason(StrEnum):
-    NONE = "none"
-    TRANSPORT = "transport"
-    STATUS = "status"
-    PROVIDER_RESPONSE = "provider_response"
-
-
-class HttpAttemptOutcome(StrEnum):
-    RESPONSE = "response"
-    TRANSPORT_ERROR = "transport_error"
 
 
 class ProfileGeneration(StrEnum):
@@ -534,41 +524,6 @@ class ChallengeResolutionEvent(ChallengeResolution):
     elapsed_ms: float | None = Field(default=None, ge=0, allow_inf_nan=False)
     actionable_observed: bool | None = None
     surface_observations: int = Field(default=0, ge=0, le=65535)
-
-
-class HttpAttemptEvent(FrozenModel):
-    event: Literal["http_attempt"] = "http_attempt"
-    provider: str = Field(pattern=r"^[a-z][a-z0-9_]{0,31}$")
-    role: HttpOperationRole
-    policy_attempt: int = Field(ge=1, le=2)
-    retry_reason: HttpRetryReason
-    impersonate: str = Field(pattern=r"^[a-z][a-z0-9_-]{0,31}$")
-    route_mode: HttpRouteMode
-    contention: bool
-    outcome: HttpAttemptOutcome
-    status: int | None = Field(default=None, ge=100, le=599)
-    transport_failure: TransportFailure | None = None
-    duration_ms: float = Field(ge=0, allow_inf_nan=False)
-    datadome_header_present: bool = False
-    datadome_cookie_present: bool = False
-    route_request_index: int | None = Field(default=None, ge=1)
-    route_id: str | None = Field(default=None, pattern=r"^http-route-[0-9a-f]{16}$")
-    session_generation_fingerprint: str | None = Field(
-        default=None, pattern=r"^[0-9a-f]{12}$"
-    )
-    # Whole-jar comparisons, not a claim about the Cookie header for this URL.
-    request_cookies_changed: bool | None = None
-    response_cookies_changed: bool | None = None
-    redirected: bool | None = None
-
-    @model_validator(mode="after")
-    def validate_outcome(self) -> HttpAttemptEvent:
-        response = self.outcome is HttpAttemptOutcome.RESPONSE
-        if response != (self.status is not None):
-            raise ValueError("HTTP response outcome/status is inconsistent")
-        if response == (self.transport_failure is not None):
-            raise ValueError("HTTP transport outcome/category is inconsistent")
-        return self
 
 
 class IdentityHandoffEvent(FrozenModel):
@@ -943,6 +898,11 @@ class RuntimeTrace:
         self._acquisition: ContextVar[_AcquisitionEvidence | None] = ContextVar(
             "runtime_acquisition", default=None
         )
+
+    def close(self) -> None:
+        """Best-effort flush of pending diagnostic health counters on shutdown."""
+        with suppress(OSError):
+            self.flush_health()
 
     def incident_snapshot(self, attempt_id: str | None) -> bytes | None:
         """Bounded current-attempt prefix, independent of process lifetime."""

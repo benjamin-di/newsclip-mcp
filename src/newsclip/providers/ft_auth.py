@@ -61,7 +61,8 @@ from ..provider_config import (
 from ..session_cookies import (
     SessionCookieFormatError,
     SessionCookiesMissing,
-    cookie_domain_allowed,
+    cookie_name_matches_prefixes,
+    has_provider_session_cookie,
     normalize_browser_cookie_export,
 )
 from ..timing import TimingStep, timing_step
@@ -507,9 +508,8 @@ class FTAcquisitionAdapter:
         return [
             cookie
             for cookie in existing
-            if any(
-                str(cookie.get("name") or "").lower().startswith(prefix)
-                for prefix in self._session_cookie_prefixes
+            if cookie_name_matches_prefixes(
+                str(cookie.get("name") or ""), self._session_cookie_prefixes
             )
         ]
 
@@ -858,9 +858,8 @@ class FTAcquisitionAdapter:
                 ) from error
             user_agent = browser.user_agent()
         if not any(
-            cookie.name.lower().startswith(prefix)
+            cookie_name_matches_prefixes(cookie.name, self._session_cookie_prefixes)
             for cookie in cookies
-            for prefix in self._session_cookie_prefixes
         ):
             raise _failure(
                 MintOutcome.UNKNOWN_FLOW,
@@ -953,8 +952,9 @@ class FTAcquisitionAdapter:
         keep: list[dict[str, object]] = []
         cleared = 0
         for cookie in existing:
-            name = str(cookie.get("name") or "").lower()
-            if any(name.startswith(prefix) for prefix in self._session_cookie_prefixes):
+            if cookie_name_matches_prefixes(
+                str(cookie.get("name") or ""), self._session_cookie_prefixes
+            ):
                 cleared += 1
                 continue
             keep.append(cookie)
@@ -1094,15 +1094,12 @@ class FTAcquisitionAdapter:
             )
 
     def _has_ft_session(self, cookies: Sequence[Mapping[str, object]]) -> bool:
-        return any(
-            bool(str(cookie.get("value", "")).strip())
-            and cookie_domain_allowed(
-                str(cookie.get("domain", "")),
-                self._cookie_domains,
-            )
-            and str(cookie.get("name", "")).lower().startswith(prefix)
-            for cookie in cookies
-            for prefix in self._session_cookie_prefixes
+        return has_provider_session_cookie(
+            "ft",
+            cookies,
+            prefixes=self._session_cookie_prefixes,
+            allowed_domains=self._cookie_domains,
+            strip_value=True,
         )
 
     def _now(self) -> datetime:

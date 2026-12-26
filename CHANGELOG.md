@@ -3,6 +3,28 @@
 All notable changes are recorded here. This project follows Semantic Versioning.
 Earlier releases are recorded in their release tags.
 
+## [2.7.0] - 2026-12-27
+
+### Changed
+
+- Require an explicit `NEWSCLIP_VERSION` in `compose.yaml` instead of falling back to floating tags, and tighten static typing across tenancy, connection controls, subscription routing, standalone, and archive modules.
+- Retire legacy runtime image files in favor of the unified root `Dockerfile`, deduplicate session-cookie matching and readiness checks, decouple HTTP event types, and make browser-driver imports lazy in challenge handling.
+
+### Added
+
+- Support an explicit read-only shared-archive snapshot path (`NEWSCLIP_SHARED_ARCHIVE_READONLY_PATH`) alongside schema-4 archive publishing so external read-only readers do not open the live writable archive SQLite database.
+- Extract a pure, network-free `build_doctor_report` helper shared by the CLI and standalone diagnostics.
+
+### Fixed
+
+- Harden browser profile leasing, disconnect fencing, control-marker adoption, guard locking, archive backup/restore isolation, and session-keeper recovery deferral and hold clearance.
+- Bound server resources, enforce per-operation deadlines and cancellation across browser launches, page fetches, challenge detection, and interstitial solvers (Cloudflare, DataDome, PerimeterX), and preserve primary CLI errors when browser cleanup fails.
+
+### Upgrade
+
+- Action required: none.
+- Rollback: compatible with 2.6.13. Archive, session, recovery, and keeper-outcome schemas are unchanged; unset `NEWSCLIP_SHARED_ARCHIVE_READONLY_PATH` if rolling back to a version prior to 2.7.0.
+
 ## [2.6.13] - 2026-12-26
 
 ### Fixed

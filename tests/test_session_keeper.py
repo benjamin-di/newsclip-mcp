@@ -2010,8 +2010,12 @@ def test_canaries_pause_under_connection_blocker_without_provider_io(
 
     result = keeper.keep("ft", allow_credential_mint=True)
 
-    assert result.action is KeeperAction.OPERATOR_ACTION_REQUIRED
-    assert result.status is SessionStatus.OPERATOR_ACTION
+    if path.startswith("recover_") and blocker == "connection_interactive":
+        assert result.action is KeeperAction.COOLDOWN
+        assert result.needs_attention is False
+    else:
+        assert result.action is KeeperAction.OPERATOR_ACTION_REQUIRED
+        assert result.status is SessionStatus.OPERATOR_ACTION
     assert result.reason_code == blocker
     assert canaries == []
     assert checks == []
@@ -2022,6 +2026,9 @@ def test_canaries_pause_under_connection_blocker_without_provider_io(
         record = store.load("ft")
         assert record.health.status is RecoveryStatus.PENDING
         assert record.health.attempts == 0
+        if blocker == "connection_interactive":
+            assert record.health.next_attempt_at is not None
+            assert record.health.next_attempt_at > NOW
 
 
 def test_session_required_false_recovery_under_defense_shares_probe_scope(tmp_path):
@@ -2298,3 +2305,2470 @@ def test_post_renewal_defense_canary_failure_preserves_session_proof_and_revisio
     assert result.status is SessionStatus.VERIFIED
     assert result.session_proof_verified is True
     assert result.renewal_revision is not None
+
+
+def test_interactive_signin_defers_pending_recovery_without_destroying_it(tmp_path):
+    from newsclip.connection_controls import ConnectionControls
+    from newsclip.models import RecoveryStatus
+    from newsclip.recovery_watch import RecoveryWatch
+    from newsclip.session_keeper import KeeperOverallState
+
+    controls = ConnectionControls(tmp_path / "sessions", clock=lambda: NOW.timestamp())
+    controls.initialize("ft", "default")
+    controls.begin("ft", "default")
+
+    sessions = RecoverySessions(needs_credentials=False)
+    sessions.connection_controls = controls
+    base_status = sessions.session_status
+
+    def status_with_controls(provider_key: str) -> SessionHealth:
+        blocker = controls.maintenance_blocker(provider_key)
+        if blocker is not None:
+            return SessionHealth(
+                provider=provider_key,
+                account_key="default",
+                status=SessionStatus.OPERATOR_ACTION,
+                failure_reason_code=blocker,
+            )
+        return base_status(provider_key)
+
+    sessions.session_status = status_with_controls
+    keeper, _, store, _, budget = _recovery_keeper(tmp_path, sessions=sessions)
+
+    result = keeper.keep("ft", allow_credential_mint=False, recovery_only=True)
+
+    assert result.action is KeeperAction.COOLDOWN
+    assert result.reason_code == "connection_interactive"
+    assert result.needs_attention is False
+    assert result.overall_state is KeeperOverallState.WAITING
+    assert sessions.logins == []
+    assert budget.attempts_today("ft") == 0
+
+    record = store.load("ft")
+    assert record is not None
+    assert record.health.status is RecoveryStatus.PENDING
+    assert record.health.reason == "connection_interactive"
+    assert record.health.attempts == 0
+    assert record.health.next_attempt_at is not None
+    assert record.health.next_attempt_at > NOW
+    assert record.health.next_attempt_at <= NOW + timedelta(minutes=15)
+
+    dispatched: list[str] = []
+    watch = RecoveryWatch(
+        store,
+        ("ft",),
+        allow_credentials=False,
+        runner=lambda provider, allow_creds, timeout: (
+            dispatched.append(provider) or {"provider": provider, "action": "idle"}
+        ),
+        utc_now=lambda: NOW + timedelta(seconds=30),
+    )
+    try:
+        watch.tick()
+    finally:
+        watch.close()
+    assert dispatched == []
+
+
+def test_interactive_signin_race_between_preflight_and_claim_defers_cleanly(tmp_path):
+    from newsclip.connection_controls import ConnectionControls
+    from newsclip.models import RecoveryStatus
+    from newsclip.session_keeper import KeeperOverallState
+
+    current_time = [NOW]
+    controls = ConnectionControls(
+        tmp_path / "sessions", clock=lambda: current_time[0].timestamp()
+    )
+    controls.initialize("ft", "default")
+
+    sessions = RecoverySessions(needs_credentials=False)
+    sessions.connection_controls = controls
+    base_status = sessions.session_status
+
+    def status_with_controls(provider_key: str) -> SessionHealth:
+        blocker = controls.maintenance_blocker(provider_key)
+        if blocker is not None:
+            return SessionHealth(
+                provider=provider_key,
+                account_key="default",
+                status=SessionStatus.OPERATOR_ACTION,
+                failure_reason_code=blocker,
+            )
+        return base_status(provider_key)
+
+    sessions.session_status = status_with_controls
+    keeper, _, store, _, _ = _recovery_keeper(
+        tmp_path,
+        sessions=sessions,
+        session_required=True,
+    )
+    store._now = lambda: current_time[0]
+    keeper._utc_now = lambda: current_time[0]
+
+    original_claim = store.claim
+    raced = [False]
+
+    def racing_claim(provider: str, diagnostic_id: str | None):
+        if not raced[0]:
+            raced[0] = True
+            controls.begin(provider, "default")
+        return original_claim(provider, diagnostic_id)
+
+    store.claim = racing_claim  # type: ignore[method-assign]
+
+    result = keeper.keep("ft", allow_credential_mint=False, recovery_only=True)
+
+    assert result.action is KeeperAction.COOLDOWN
+    assert result.reason_code == "connection_interactive"
+    assert result.needs_attention is False
+    assert result.overall_state is KeeperOverallState.WAITING
+    assert sessions.logins == []
+
+    record = store.load("ft")
+    assert record is not None
+    assert record.health.status is RecoveryStatus.PENDING
+    assert record.health.reason == "connection_interactive"
+    assert record.health.attempts == 0
+    assert record.health.episode_attempts == 0
+    assert record.reconciliation_started is False
+    assert record.health.next_attempt_at is not None
+    assert record.health.next_attempt_at > NOW
+
+    # Once the interactive window expires and deferral elapses, the next eligible
+    # cycle still performs full renewal (calls login) instead of read-only check.
+    current_time[0] = NOW + timedelta(minutes=21)
+    followup = keeper.keep("ft", allow_credential_mint=False, recovery_only=True)
+    assert followup.action is KeeperAction.RENEWED
+    assert len(sessions.logins) == 1
+    settled = store.load("ft")
+    assert settled is not None
+    assert settled.health.status is RecoveryStatus.SUCCEEDED
+
+
+def test_interactive_window_closing_between_status_and_blocker_rechecks(
+    tmp_path,
+):
+    from newsclip.models import RecoveryStatus
+
+    sessions = RecoverySessions(needs_credentials=False)
+    base_status = sessions.session_status
+    calls = [0]
+
+    def status_then_clear(provider_key: str) -> SessionHealth:
+        calls[0] += 1
+        if calls[0] == 1:
+            return SessionHealth(
+                provider=provider_key,
+                account_key="default",
+                status=SessionStatus.OPERATOR_ACTION,
+                failure_reason_code="connection_interactive",
+            )
+        return base_status(provider_key)
+
+    sessions.session_status = status_then_clear
+    sessions.maintenance_blocker = lambda provider_key: None  # type: ignore[attr-defined]
+    keeper, _, store, _, _ = _recovery_keeper(
+        tmp_path, sessions=sessions, session_required=True
+    )
+
+    result = keeper.keep("ft", allow_credential_mint=False, recovery_only=True)
+
+    assert result.action is KeeperAction.RENEWED
+    record = store.load("ft")
+    assert record is not None
+    assert record.health.status is RecoveryStatus.SUCCEEDED
+    assert record.health.reason != "account_action"
+
+
+def test_interactive_signin_defers_when_defense_pending(tmp_path):
+    from newsclip.connection_controls import ConnectionControls
+    from newsclip.models import RecoveryStatus
+    from newsclip.recovery_watch import RecoveryWatch
+
+    controls = ConnectionControls(tmp_path / "sessions", clock=lambda: NOW.timestamp())
+    controls.initialize("ft", "default")
+    controls.begin("ft", "default")
+
+    sessions = RecoverySessions(needs_credentials=False)
+    sessions.connection_controls = controls
+    sessions.maintenance_blocker = controls.maintenance_blocker  # type: ignore[attr-defined]
+    sessions.defense_pending = lambda provider_key: True  # type: ignore[method-assign]
+    keeper, _, store, _, _ = _recovery_keeper(tmp_path, sessions=sessions)
+
+    result = keeper.keep("ft", allow_credential_mint=False, recovery_only=True)
+
+    assert result.action is KeeperAction.COOLDOWN
+    assert result.reason_code == "connection_interactive"
+    assert result.needs_attention is False
+    record = store.load("ft")
+    assert record is not None
+    assert record.health.status is RecoveryStatus.PENDING
+    assert record.health.reason == "connection_interactive"
+    assert record.health.next_attempt_at is not None
+    assert record.health.next_attempt_at > NOW
+
+    dispatched: list[str] = []
+    watch = RecoveryWatch(
+        store,
+        ("ft",),
+        allow_credentials=False,
+        runner=lambda provider, allow_creds, timeout: (
+            dispatched.append(provider) or {"provider": provider, "action": "idle"}
+        ),
+        utc_now=lambda: NOW + timedelta(seconds=30),
+    )
+    try:
+        watch.tick()
+    finally:
+        watch.close()
+    assert dispatched == []
+
+
+def test_permanent_disconnect_still_stops_pending_recovery(tmp_path):
+    from newsclip.connection_controls import ConnectionControls
+    from newsclip.models import RecoveryStatus
+
+    controls = ConnectionControls(tmp_path / "sessions", clock=lambda: NOW.timestamp())
+    controls.initialize("ft", "default")
+    revision = controls.suspend("ft", "default")
+    controls.disconnected("ft", "default", revision=revision)
+
+    sessions = RecoverySessions(needs_credentials=False)
+    sessions.connection_controls = controls
+    sessions.session_status = lambda provider_key: SessionHealth(
+        provider=provider_key,
+        account_key="default",
+        status=SessionStatus.OPERATOR_ACTION,
+        failure_reason_code=controls.maintenance_blocker(provider_key),
+    )
+    keeper, _, store, _, _ = _recovery_keeper(tmp_path, sessions=sessions)
+
+    result = keeper.keep("ft", allow_credential_mint=False, recovery_only=True)
+
+    assert result.action is KeeperAction.OPERATOR_ACTION_REQUIRED
+    record = store.load("ft")
+    assert record is not None
+    assert record.health.status is RecoveryStatus.FAILED
+    assert record.health.reason == "account_action"
+    assert record.health.next_attempt_at is None
+
+
+def test_provider_guard_busy_during_recovery_defers_instead_of_terminally_failing(
+    tmp_path,
+):
+    from types import SimpleNamespace
+
+    from newsclip.models import RecoveryStatus
+    from newsclip.provider_guard import GuardAction, ProviderGuardBusyError
+
+    current_time = [NOW]
+    sessions = RecoverySessions(needs_credentials=False)
+    real_login = sessions.login
+    busy = [True]
+
+    def login_with_transient_busy_guard(*args, **kwargs):
+        if busy[0]:
+            raise ProviderGuardBusyError("provider guard lock busy")
+        result = real_login(*args, **kwargs)
+        guard.hold = None
+        return result
+
+    sessions.login = login_with_transient_busy_guard
+    guard = FakeGuard(SimpleNamespace(action=GuardAction.SESSION_PROMOTION_REQUIRED))
+    keeper, _, store, _, _ = _recovery_keeper(
+        tmp_path, sessions=sessions, session_required=True
+    )
+    store._now = lambda: current_time[0]
+    keeper._utc_now = lambda: current_time[0]
+    keeper._guard = guard
+
+    result = keeper.keep("ft", allow_credential_mint=False, recovery_only=True)
+
+    assert result.action is KeeperAction.COOLDOWN
+    assert result.reason_code == "provider_guard_busy"
+    assert result.needs_attention is False
+    record = store.load("ft")
+    assert record is not None
+    assert record.health.status is RecoveryStatus.PENDING
+    assert record.health.reason == "provider_guard_busy"
+    assert record.reconciliation_started is False
+
+    # Once contention clears, SESSION_PROMOTION_REQUIRED still allows renewal.
+    busy[0] = False
+    current_time[0] = NOW + timedelta(minutes=21)
+    followup = keeper.keep("ft", allow_credential_mint=False, recovery_only=True)
+    assert followup.action is KeeperAction.RENEWED
+    assert len(sessions.logins) == 1
+
+
+def test_interrupted_running_recovery_does_not_replay_login_after_interactive_race(
+    tmp_path,
+):
+    from newsclip.connection_controls import ConnectionControls
+    from newsclip.models import RecoveryStatus
+
+    current_time = [NOW]
+    controls = ConnectionControls(
+        tmp_path / "sessions", clock=lambda: current_time[0].timestamp()
+    )
+    controls.initialize("ft", "default")
+
+    sessions = RecoverySessions(needs_credentials=False)
+    sessions.connection_controls = controls
+    keeper, _, store, _, _ = _recovery_keeper(
+        tmp_path, sessions=sessions, session_required=True
+    )
+    store._now = lambda: current_time[0]
+    keeper._utc_now = lambda: current_time[0]
+
+    # Simulate an interrupted prior RUNNING dispatch (attempts=1, status=RUNNING).
+    claimed = store.claim("ft", "prior-crash")
+    assert claimed is not None and claimed.health.status is RecoveryStatus.RUNNING
+
+    # Interactive sign-in starts right as reconciliation re-claims the interrupted run.
+    original_claim = store.claim
+    raced = [False]
+
+    def racing_claim(provider: str, diagnostic_id: str | None):
+        if not raced[0]:
+            raced[0] = True
+            controls.begin(provider, "default")
+        return original_claim(provider, diagnostic_id)
+
+    store.claim = racing_claim  # type: ignore[method-assign]
+    sessions.maintenance_blocker = controls.maintenance_blocker  # type: ignore[attr-defined]
+
+    result = keeper.keep("ft", allow_credential_mint=False, recovery_only=True)
+    assert result.action is KeeperAction.COOLDOWN
+    assert result.reason_code == "connection_interactive"
+    deferred = store.load("ft")
+    assert deferred is not None
+    assert deferred.health.attempts == 1
+    assert deferred.reconciliation_started is True
+
+    # After interactive window expires, reconciliation stays read-only (no replay).
+    current_time[0] = NOW + timedelta(minutes=21)
+    keeper.keep("ft", allow_credential_mint=False, recovery_only=True)
+    assert sessions.logins == []
+
+
+def test_late_interactive_race_and_post_verification_interactive_defer(tmp_path):
+    from newsclip.connection_controls import ConnectionControls
+    from newsclip.models import RecoveryStatus
+
+    # Case 1: Interactive window opens during recovery_generation() before login.
+    current_time = [NOW]
+    controls = ConnectionControls(
+        tmp_path / "sessions", clock=lambda: current_time[0].timestamp()
+    )
+    controls.initialize("ft", "default")
+    sessions = RecoverySessions(needs_credentials=False)
+    sessions.connection_controls = controls
+    sessions.maintenance_blocker = controls.maintenance_blocker  # type: ignore[attr-defined]
+    keeper, _, store, _, _ = _recovery_keeper(
+        tmp_path, sessions=sessions, session_required=True
+    )
+    store._now = lambda: current_time[0]
+    keeper._utc_now = lambda: current_time[0]
+
+    base_gen = sessions.recovery_generation
+    triggered = [False]
+
+    def racing_generation(provider: str):
+        if not triggered[0]:
+            triggered[0] = True
+            controls.begin(provider, "default")
+        return base_gen(provider)
+
+    sessions.recovery_generation = racing_generation  # type: ignore[method-assign]
+
+    result = keeper.keep("ft", allow_credential_mint=False, recovery_only=True)
+    assert result.action is KeeperAction.COOLDOWN
+    assert result.reason_code == "connection_interactive"
+    rec = store.load("ft")
+    assert rec is not None
+    assert rec.health.attempts == 0
+    assert rec.reconciliation_started is False
+
+    current_time[0] = NOW + timedelta(minutes=21)
+    followup = keeper.keep("ft", allow_credential_mint=False, recovery_only=True)
+    assert followup.action is KeeperAction.RENEWED
+    assert len(sessions.logins) == 1
+
+    # Case 2: Interactive window closes between _renewal_blocker and follow-up check.
+    sessions2 = RecoverySessions(needs_credentials=False)
+    base_status2 = sessions2.session_status
+    post_verify_armed = [False]
+    post_verify_seen = [False]
+
+    def status_post_verify(provider_key: str) -> SessionHealth:
+        if post_verify_armed[0] and not post_verify_seen[0]:
+            post_verify_seen[0] = True
+            return SessionHealth(
+                provider=provider_key,
+                account_key="default",
+                status=SessionStatus.OPERATOR_ACTION,
+                failure_reason_code="connection_interactive",
+            )
+        return base_status2(provider_key)
+
+    sessions2.session_status = status_post_verify
+    sessions2.maintenance_blocker = lambda provider_key: None  # type: ignore[attr-defined]
+    keeper2, _, store2, _, _ = _recovery_keeper(
+        tmp_path / "case2", sessions=sessions2, session_required=True
+    )
+    real_session_verified = store2.session_verified
+
+    def arm_post_verify(rec, **kwargs):
+        result_rec = real_session_verified(rec, **kwargs)
+        post_verify_armed[0] = True
+        return result_rec
+
+    store2.session_verified = arm_post_verify  # type: ignore[method-assign]
+    res2 = keeper2.keep("ft", allow_credential_mint=False, recovery_only=True)
+    assert res2.action is KeeperAction.COOLDOWN
+    assert res2.reason_code == "connection_interactive"
+    rec2 = store2.load("ft")
+    assert rec2 is not None
+    assert rec2.health.status is RecoveryStatus.PENDING
+    assert rec2.health.reason == "connection_interactive"
+
+
+def test_failed_session_evidence_hold_clear_does_not_strand_running_recovery(tmp_path):
+    from types import SimpleNamespace
+
+    from newsclip.models import RecoveryStatus
+    from newsclip.provider_guard import GuardAction, ProviderGuardPersistenceError
+
+    sessions = RecoverySessions(needs_credentials=False)
+
+    def login_with_broken_hold_clear(*args, **kwargs):
+        raise ProviderGuardPersistenceError("provider guard hold clear failed")
+
+    sessions.login = login_with_broken_hold_clear
+    keeper, _, store, _, _ = _recovery_keeper(
+        tmp_path, sessions=sessions, session_required=True
+    )
+    keeper._guard = FakeGuard(
+        SimpleNamespace(action=GuardAction.SESSION_PROMOTION_REQUIRED)
+    )
+
+    result = keeper.keep("ft", allow_credential_mint=False, recovery_only=True)
+
+    assert result.action in {KeeperAction.RENEWAL_FAILED, KeeperAction.CHECK_FAILED}
+    assert result.needs_attention is True
+    record = store.load("ft")
+    assert record is not None
+    assert record.health.status is RecoveryStatus.FAILED
+    assert record.health.status is not RecoveryStatus.RUNNING
+
+
+def test_interactive_signin_during_publication_renewal_and_record_defers(
+    tmp_path,
+):
+    from newsclip.connection_controls import ConnectionControls
+    from newsclip.models import RecoveryStatus
+
+    # Subcase A: Interactive sign-in opens right before session publication.
+    clock_a = [NOW]
+    controls_a = ConnectionControls(
+        tmp_path / "a-sessions", clock=lambda: clock_a[0].timestamp()
+    )
+    controls_a.initialize("ft", "default")
+    sessions_a = RecoverySessions(needs_credentials=False)
+    sessions_a.connection_controls = controls_a
+    sessions_a.maintenance_blocker = controls_a.maintenance_blocker  # type: ignore[attr-defined]
+    base_status_a = sessions_a.session_status
+
+    def status_a(provider_key: str) -> SessionHealth:
+        blocker = controls_a.maintenance_blocker(provider_key)
+        if blocker is not None:
+            return SessionHealth(
+                provider=provider_key,
+                account_key="default",
+                status=SessionStatus.OPERATOR_ACTION,
+                failure_reason_code=blocker,
+            )
+        return base_status_a(provider_key)
+
+    def login_pub_race(provider_key: str, **kwargs):
+        from newsclip.renewal_observation import renewal_observation_point
+
+        sessions_a.logins.append(bool(kwargs.get("allow_credential_mint", True)))
+        with renewal_observation_point(provider_key):
+            controls_a.begin(provider_key, "default")
+            with controls_a.publication(provider_key, "default", authority=True):
+                pass
+
+    sessions_a.session_status = status_a
+    sessions_a.login = login_pub_race
+    keeper_a, _, store_a, _, _ = _recovery_keeper(
+        tmp_path / "a", sessions=sessions_a, session_required=True
+    )
+    store_a._now = lambda: clock_a[0]
+    keeper_a._utc_now = lambda: clock_a[0]
+    keeper_a._outcomes = KeeperOutcomeStore(
+        tmp_path / "a-outcomes", utc_now=lambda: clock_a[0]
+    )
+
+    res_a = keeper_a.keep("ft", allow_credential_mint=False, recovery_only=True)
+    assert res_a.action is KeeperAction.COOLDOWN
+    assert res_a.reason_code == "connection_interactive"
+    rec_a = store_a.load("ft")
+    assert rec_a is not None
+    assert rec_a.health.status is RecoveryStatus.PENDING
+    assert rec_a.health.reason == "connection_interactive"
+    assert rec_a.reconciliation_started is True
+    assert len(sessions_a.logins) == 1
+
+    # Subcase B: Interactive sign-in starts right after login succeeds.
+    clock_b = [NOW]
+    controls_b = ConnectionControls(
+        tmp_path / "b-sessions", clock=lambda: clock_b[0].timestamp()
+    )
+    controls_b.initialize("ft", "default")
+    sessions_b = RecoverySessions(needs_credentials=False)
+    sessions_b.connection_controls = controls_b
+    sessions_b.maintenance_blocker = controls_b.maintenance_blocker  # type: ignore[attr-defined]
+    base_status_b = sessions_b.session_status
+    real_login_b = sessions_b.login
+
+    def status_b(provider_key: str) -> SessionHealth:
+        blocker = controls_b.maintenance_blocker(provider_key)
+        if blocker is not None:
+            return SessionHealth(
+                provider=provider_key,
+                account_key="default",
+                status=SessionStatus.OPERATOR_ACTION,
+                failure_reason_code=blocker,
+            )
+        return base_status_b(provider_key)
+
+    def login_then_interactive(provider_key: str, **kwargs):
+        out = real_login_b(provider_key, **kwargs)
+        controls_b.begin(provider_key, "default")
+        return out
+
+    sessions_b.session_status = status_b
+    sessions_b.login = login_then_interactive
+    keeper_b, _, store_b, _, _ = _recovery_keeper(
+        tmp_path / "b", sessions=sessions_b, session_required=True
+    )
+    store_b._now = lambda: clock_b[0]
+    keeper_b._utc_now = lambda: clock_b[0]
+    keeper_b._outcomes = KeeperOutcomeStore(
+        tmp_path / "b-outcomes", utc_now=lambda: clock_b[0]
+    )
+
+    res_b = keeper_b.keep("ft", allow_credential_mint=False, recovery_only=True)
+    assert res_b.action is KeeperAction.COOLDOWN
+    assert res_b.reason_code == "connection_interactive"
+    rec_b = store_b.load("ft")
+    assert rec_b is not None
+    assert rec_b.health.status is RecoveryStatus.PENDING
+    assert rec_b.reconciliation_started is True
+
+    clock_b[0] = NOW + timedelta(minutes=21)
+    followup_b = keeper_b.keep("ft", allow_credential_mint=False, recovery_only=True)
+    assert followup_b.action is KeeperAction.CHECKED
+    assert len(sessions_b.logins) == 1
+
+    # Subcase C: Interactive sign-in starts during outcome recording.
+    clock_c = [NOW]
+    controls_c = ConnectionControls(
+        tmp_path / "c-sessions", clock=lambda: clock_c[0].timestamp()
+    )
+    controls_c.initialize("ft", "default")
+    sessions_c = RecoverySessions(needs_credentials=False)
+    sessions_c.connection_controls = controls_c
+    sessions_c.maintenance_blocker = controls_c.maintenance_blocker  # type: ignore[attr-defined]
+    base_status_c = sessions_c.session_status
+
+    def status_c(provider_key: str) -> SessionHealth:
+        blocker = controls_c.maintenance_blocker(provider_key)
+        if blocker is not None:
+            return SessionHealth(
+                provider=provider_key,
+                account_key="default",
+                status=SessionStatus.OPERATOR_ACTION,
+                failure_reason_code=blocker,
+            )
+        return base_status_c(provider_key)
+
+    sessions_c.session_status = status_c
+    keeper_c, _, store_c, _, _ = _recovery_keeper(
+        tmp_path / "c", sessions=sessions_c, session_required=True
+    )
+    store_c._now = lambda: clock_c[0]
+    keeper_c._utc_now = lambda: clock_c[0]
+    outcomes_c = KeeperOutcomeStore(tmp_path / "c-outcomes", utc_now=lambda: clock_c[0])
+    real_record_c = outcomes_c.record
+    raced_c = [False]
+
+    def record_with_interactive_race(*args, **kwargs):
+        out = real_record_c(*args, **kwargs)
+        if not raced_c[0]:
+            raced_c[0] = True
+            controls_c.begin("ft", "default")
+        return out
+
+    outcomes_c.record = record_with_interactive_race  # type: ignore[method-assign]
+    keeper_c._outcomes = outcomes_c
+
+    res_c = keeper_c.keep("ft", allow_credential_mint=False, recovery_only=True)
+    assert res_c.action is KeeperAction.COOLDOWN
+    assert res_c.reason_code == "connection_interactive"
+    rec_c = store_c.load("ft")
+    assert rec_c is not None
+    assert rec_c.health.status is RecoveryStatus.PENDING
+    assert rec_c.health.session_verified is True
+    assert rec_c.reconciliation_started is True
+
+    clock_c[0] = NOW + timedelta(minutes=21)
+    followup_c = keeper_c.keep("ft", allow_credential_mint=False, recovery_only=True)
+    assert followup_c.action is KeeperAction.CHECKED
+    assert followup_c.recovery is not None
+    assert followup_c.recovery.status is RecoveryStatus.SUCCEEDED
+    assert followup_c.recovery.session_verified is True
+    assert followup_c.recovery.article_verified is True
+    assert len(sessions_c.logins) == 1
+
+
+def test_real_provider_guard_contention_during_recovery_defers_and_retains_verification(
+    tmp_path, monkeypatch
+):
+    from newsclip import composition
+    from newsclip.models import RecoveryStatus
+    from newsclip.provenance import BuildIdentity, BuildIdentitySource
+    from newsclip.provider_guard import GuardAction, ProviderGuard, ProviderGuardStore
+
+    current_time = [NOW]
+    guard_store = ProviderGuardStore(
+        tmp_path / "provider-guard",
+        build_identity=BuildIdentity(
+            revision="a" * 40,
+            dirty=False,
+            source_fingerprint="a" * 64,
+            source=BuildIdentitySource.ENVIRONMENT,
+        ),
+        utc_now=lambda: current_time[0],
+        lock_timeout_seconds=0.05,
+    )
+    guard = ProviderGuard(
+        registry=composition.build_registry(),
+        store=guard_store,
+    )
+    # Seed a real SESSION_PROMOTION_REQUIRED hold.
+    guard.run(
+        "ft",
+        lambda: ProviderCheckResult(
+            provider="ft",
+            ok=False,
+            failure=ProviderCheckFailure.SESSION_REQUIRED,
+        ),
+    )
+    hold = guard.peek("ft")
+    assert hold is not None and hold.action is GuardAction.SESSION_PROMOTION_REQUIRED
+
+    # Wire the real best-effort composition callback on login.
+    monkeypatch.setattr(composition, "build_provider_guard", lambda: guard)
+    sessions = RecoverySessions(needs_credentials=False)
+    real_login = sessions.login
+
+    def login_with_real_hold_clear(provider_key: str, **kwargs):
+        hold_id = guard.session_evidence_target(provider_key)
+        out = real_login(provider_key, **kwargs)
+        if hold_id is not None:
+            composition._clear_session_evidence_hold(provider_key, hold_id)
+        return out
+
+    sessions.login = login_with_real_hold_clear
+    keeper, _, store, _, _ = _recovery_keeper(
+        tmp_path, sessions=sessions, session_required=True
+    )
+    store._now = lambda: current_time[0]
+    keeper._utc_now = lambda: current_time[0]
+    keeper._guard = guard
+
+    # Hold the real guard lock while recovery runs (production callback swallows busy).
+    with guard_store.locked("ft"):
+        result = keeper.keep("ft", allow_credential_mint=False, recovery_only=True)
+
+    assert result.action is KeeperAction.COOLDOWN
+    assert result.reason_code == "provider_guard_busy"
+    assert result.needs_attention is False
+    record = store.load("ft")
+    assert record is not None
+    assert record.health.status is RecoveryStatus.PENDING
+    assert record.health.session_verified is True
+    assert record.health.reason == "provider_guard_busy"
+    assert record.reconciliation_started is True
+    assert len(sessions.logins) == 1
+
+    # Once the guard lock is released, follow-up clears the hold and reconciles
+    # read-only without replaying login.
+    current_time[0] = NOW + timedelta(minutes=21)
+    followup = keeper.keep("ft", allow_credential_mint=False, recovery_only=True)
+    assert followup.action is KeeperAction.CHECKED
+    assert followup.recovery is not None
+    assert followup.recovery.status is RecoveryStatus.SUCCEEDED
+    assert followup.recovery.session_verified is True
+    assert followup.recovery.article_verified is True
+    assert guard.peek("ft") is None
+    assert len(sessions.logins) == 1
+
+
+def test_dispatched_article_read_does_not_refund_attempt_on_interactive_race(tmp_path):
+    from newsclip.connection_controls import ConnectionControls
+    from newsclip.models import RecoveryStatus
+
+    current_time = [NOW]
+    controls = ConnectionControls(
+        tmp_path / "sessions", clock=lambda: current_time[0].timestamp()
+    )
+    controls.initialize("ft", "default")
+    sessions = RecoverySessions(needs_credentials=False)
+    sessions.connection_controls = controls
+    sessions.maintenance_blocker = controls.maintenance_blocker  # type: ignore[attr-defined]
+
+    def read_then_interactive(provider: str, url: str) -> None:
+        sessions.article_checks.append(url)
+        controls.begin(provider, "default")
+        raise SessionRequiredError("session_required")
+
+    sessions.verify_recovery_article = read_then_interactive  # type: ignore[method-assign]
+    keeper, _, store, _, _ = _recovery_keeper(
+        tmp_path, sessions=sessions, session_required=False
+    )
+    store._now = lambda: current_time[0]
+    keeper._utc_now = lambda: current_time[0]
+
+    result = keeper.keep("ft", allow_credential_mint=False, recovery_only=True)
+    assert result.action is KeeperAction.COOLDOWN
+    assert result.reason_code == "connection_interactive"
+    assert len(sessions.article_checks) == 1
+    record = store.load("ft")
+    assert record is not None
+    assert record.health.status is RecoveryStatus.PENDING
+    assert record.health.attempts == 1
+    assert record.reconciliation_started is True
+    assert record.session_required is True
+    assert record.health.next_attempt_at is not None
+    assert record.health.next_attempt_at >= NOW + timedelta(minutes=20)
+
+    # Durable 20-minute backoff must block re-dispatch at +10 minutes.
+    current_time[0] = NOW + timedelta(minutes=10)
+    early = keeper.keep("ft", allow_credential_mint=False, recovery_only=True)
+    assert early.action is KeeperAction.COOLDOWN
+    assert len(sessions.article_checks) == 1
+
+
+def test_interactive_signin_after_publication_with_guard_contention_clears_hold(
+    tmp_path, monkeypatch
+):
+    from newsclip import composition
+    from newsclip.connection_controls import ConnectionControls
+    from newsclip.models import RecoveryStatus
+    from newsclip.provenance import BuildIdentity, BuildIdentitySource
+    from newsclip.provider_guard import GuardAction, ProviderGuard, ProviderGuardStore
+    from newsclip.renewal_observation import (
+        current_revision,
+        renewal_observation_point,
+    )
+
+    current_time = [NOW]
+    controls = ConnectionControls(
+        tmp_path / "sessions", clock=lambda: current_time[0].timestamp()
+    )
+    controls.initialize("ft", "default")
+    guard_store = ProviderGuardStore(
+        tmp_path / "provider-guard",
+        build_identity=BuildIdentity(
+            revision="a" * 40,
+            dirty=False,
+            source_fingerprint="a" * 64,
+            source=BuildIdentitySource.ENVIRONMENT,
+        ),
+        utc_now=lambda: current_time[0],
+        lock_timeout_seconds=0.05,
+    )
+    guard = ProviderGuard(
+        registry=composition.build_registry(),
+        store=guard_store,
+    )
+    guard.run(
+        "ft",
+        lambda: ProviderCheckResult(
+            provider="ft",
+            ok=False,
+            failure=ProviderCheckFailure.SESSION_REQUIRED,
+        ),
+    )
+    hold = guard.peek("ft")
+    assert hold is not None and hold.action is GuardAction.SESSION_PROMOTION_REQUIRED
+
+    outcomes = KeeperOutcomeStore(
+        tmp_path / "outcomes", utc_now=lambda: current_time[0]
+    )
+    monkeypatch.setattr(composition, "build_provider_guard", lambda: guard)
+    sessions = RecoverySessions(needs_credentials=False)
+    sessions.connection_controls = controls
+    sessions.maintenance_blocker = controls.maintenance_blocker  # type: ignore[attr-defined]
+    base_status = sessions.session_status
+    real_login = sessions.login
+
+    def status_with_controls(provider_key: str) -> SessionHealth:
+        blocker = controls.maintenance_blocker(provider_key)
+        if blocker is not None:
+            return SessionHealth(
+                provider=provider_key,
+                account_key="default",
+                status=SessionStatus.OPERATOR_ACTION,
+                failure_reason_code=blocker,
+                last_verified_at=sessions.last_verified_at,
+            )
+        return base_status(provider_key)
+
+    def login_then_interactive_under_contention(provider_key: str, **kwargs):
+        hold_id = guard.session_evidence_target(provider_key)
+        with renewal_observation_point(provider_key):
+            out = real_login(provider_key, **kwargs)
+        # Interactive sign-in opens immediately after publication; service still
+        # records verified_revision and attempts best-effort hold clear.
+        controls.begin(provider_key, "default")
+        outcomes.verified(provider_key, revision=current_revision(provider_key))
+        if hold_id is not None:
+            composition._clear_session_evidence_hold(provider_key, hold_id)
+        return out
+
+    sessions.session_status = status_with_controls
+    sessions.login = login_then_interactive_under_contention
+    keeper, _, store, _, _ = _recovery_keeper(
+        tmp_path, sessions=sessions, session_required=True
+    )
+    store._now = lambda: current_time[0]
+    keeper._utc_now = lambda: current_time[0]
+    keeper._guard = guard
+    keeper._outcomes = outcomes
+
+    with guard_store.locked("ft"):
+        result = keeper.keep("ft", allow_credential_mint=False, recovery_only=True)
+
+    assert result.action is KeeperAction.COOLDOWN
+    assert result.reason_code == "connection_interactive"
+    rec = store.load("ft")
+    assert rec is not None
+    assert rec.health.status is RecoveryStatus.PENDING
+    assert rec.health.session_verified is True
+    assert rec.reconciliation_started is True
+    assert rec.health.next_attempt_at is not None
+    assert rec.health.next_attempt_at >= NOW + timedelta(minutes=20)
+    assert len(sessions.logins) == 1
+
+    # Durable 20-minute backoff must block re-dispatch at +1 minute.
+    current_time[0] = NOW + timedelta(minutes=1)
+    too_soon = keeper.keep("ft", allow_credential_mint=False, recovery_only=True)
+    assert too_soon.action is KeeperAction.COOLDOWN
+    assert len(sessions.logins) == 1
+
+    # Once backoff, interactive window, and guard contention clear, the
+    # superseded hold is cleared and recovery reconciles read-only.
+    current_time[0] = NOW + timedelta(minutes=25)
+    followup = keeper.keep("ft", allow_credential_mint=False, recovery_only=True)
+    assert followup.action is KeeperAction.CHECKED
+    assert followup.recovery is not None
+    assert followup.recovery.status is RecoveryStatus.SUCCEEDED
+    assert followup.recovery.session_verified is True
+    assert followup.recovery.article_verified is True
+    assert guard.peek("ft") is None
+    assert len(sessions.logins) == 1
+
+
+@pytest.mark.parametrize("case", ["fail", "pending", "replacement", "disconnect"])
+def test_stale_verification_does_not_clear_protected_holds(tmp_path, monkeypatch, case):
+    from test_provider_guard import _identity
+    from test_renewal_ordering import failure
+
+    from newsclip import composition
+    from newsclip.connection_controls import ConnectionControls
+    from newsclip.keeper_outcomes import KeeperOutcomeStore
+    from newsclip.models import RecoveryStatus
+    from newsclip.provider_check import ProviderCheckFailure, ProviderCheckResult
+    from newsclip.provider_guard import ProviderGuard, ProviderGuardStore
+    from newsclip.providers import ProviderRegistry
+    from newsclip.providers.ft import FTProvider
+    from newsclip.renewal_observation import (
+        current_revision,
+        renewal_observation_point,
+    )
+
+    current_time = [NOW]
+    controls = ConnectionControls(
+        tmp_path / "sessions", clock=lambda: current_time[0].timestamp()
+    )
+    controls.initialize("ft", "default")
+    outcomes = KeeperOutcomeStore(
+        tmp_path / "outcomes", utc_now=lambda: current_time[0]
+    )
+    guard_store = ProviderGuardStore(
+        tmp_path / "guard",
+        build_identity=_identity(),
+        utc_now=lambda: current_time[0],
+        lock_timeout_seconds=0.01,
+    )
+    guard = ProviderGuard(
+        registry=ProviderRegistry((FTProvider(),)),
+        store=guard_store,
+    )
+    monkeypatch.setattr(composition, "build_provider_guard", lambda: guard)
+
+    def create_hold() -> None:
+        guard.run(
+            "ft",
+            lambda: ProviderCheckResult(
+                provider="ft", ok=False, failure=ProviderCheckFailure.SESSION_REQUIRED
+            ),
+        )
+
+    create_hold()
+    current_time[0] = NOW + timedelta(minutes=1)
+
+    sessions = RecoverySessions(needs_credentials=False)
+    sessions.connection_controls = controls
+    sessions.maintenance_blocker = controls.maintenance_blocker  # type: ignore[attr-defined]
+    base_status = sessions.session_status
+    real_login = sessions.login
+
+    def status_with_controls(provider_key: str) -> SessionHealth:
+        blocker = controls.maintenance_blocker(provider_key)
+        if blocker is not None:
+            return SessionHealth(
+                provider=provider_key,
+                account_key="default",
+                status=SessionStatus.OPERATOR_ACTION,
+                failure_reason_code=blocker,
+                last_verified_at=sessions.last_verified_at,
+            )
+        return base_status(provider_key)
+
+    def login_then_interactive(provider_key: str, **kwargs):
+        hold_id = guard.session_evidence_target(provider_key)
+        with renewal_observation_point(provider_key):
+            out = real_login(provider_key, **kwargs)
+        controls.begin(provider_key, "default")
+        outcomes.verified(provider_key, revision=current_revision(provider_key))
+        if hold_id is not None:
+            composition._clear_session_evidence_hold(provider_key, hold_id)
+        return out
+
+    sessions.session_status = status_with_controls
+    sessions.login = login_then_interactive
+    keeper, _, store, _, _ = _recovery_keeper(
+        tmp_path, sessions=sessions, session_required=True
+    )
+    store._now = lambda: current_time[0]
+    keeper._utc_now = lambda: current_time[0]
+    keeper._guard = guard
+    keeper._outcomes = outcomes
+
+    with guard_store.locked("ft"):
+        first = keeper.keep("ft", allow_credential_mint=False, recovery_only=True)
+    assert first.action is KeeperAction.COOLDOWN
+    assert first.reason_code == "connection_interactive"
+    assert guard.peek("ft") is not None
+
+    if case == "fail":
+        outcomes.record(failure(outcomes.issue_observation("ft")), max_age_hours=12)
+    elif case == "pending":
+        outcomes.issue_observation("ft")
+    elif case == "replacement":
+        original = guard.peek("ft")
+        assert original is not None
+        guard.acknowledge("ft", hold_id=original.hold_id)
+        create_hold()
+    elif case == "disconnect":
+        disconnected = [False]
+
+        def disconnect_after_status(provider_key: str) -> SessionHealth:
+            health = status_with_controls(provider_key)
+            if not disconnected[0]:
+                disconnected[0] = True
+                controls.disconnected(
+                    provider_key, revision=controls.suspend(provider_key)
+                )
+            return health
+
+        sessions.session_status = disconnect_after_status
+
+    current_time[0] = NOW + timedelta(minutes=25)
+    followup = keeper.keep("ft", allow_credential_mint=False, recovery_only=True)
+    assert guard.peek("ft") is not None
+    if case == "disconnect":
+        assert followup.action is KeeperAction.OPERATOR_ACTION_REQUIRED
+        rec = store.load("ft")
+        assert rec is not None
+        assert rec.health.status is RecoveryStatus.FAILED
+        assert rec.health.reason == "account_action"
+    else:
+        assert followup.action is KeeperAction.HELD
+
+
+def test_pre_dispatch_interactive_rejection_preserves_recovery_and_credential_budgets(
+    tmp_path,
+):
+    from test_ft_account_action import ARTICLE_URL, Http
+    from test_provider_guard import _identity
+    from test_sessions import FakeAdapter, _store
+
+    from newsclip.extraction import TrafilaturaExtractor
+    from newsclip.keeper_outcomes import KeeperOutcomeStore
+    from newsclip.models import ProviderReadiness, RecoveryStatus
+    from newsclip.provider_guard import ProviderGuard, ProviderGuardStore
+    from newsclip.providers import ProviderRegistry
+    from newsclip.providers.ft import FTProvider
+    from newsclip.recovery import RecoveryStore
+    from newsclip.service import NewsclipService
+
+    def _build(case_root: Path):
+        t = [NOW]
+
+        def now() -> datetime:
+            return t[0]
+
+        adapter = FakeAdapter(profile=case_root / "profiles/ft/default")
+        sessions = _store(case_root / "state", clock=now, adapter=adapter)
+        controls = sessions.connection_controls
+        controls.initialize("ft")
+        t[0] += timedelta(minutes=1)
+        rec = RecoveryStore(case_root / "rec", utc_now=now)
+        out = KeeperOutcomeStore(case_root / "out", utc_now=now)
+        reg = ProviderRegistry((FTProvider(),))
+        guard = ProviderGuard(
+            registry=reg,
+            store=ProviderGuardStore(
+                case_root / "guard",
+                build_identity=_identity(),
+                utc_now=now,
+                lock_timeout_seconds=0.01,
+            ),
+        )
+        svc = NewsclipService(
+            reg,
+            Http(),
+            TrafilaturaExtractor(),
+            sessions=sessions,
+            keeper_outcomes=out,
+            recovery_store=rec,
+            wall_clock=now,
+        )
+        budget = CredentialBudget(case_root / "budget", utc_now=now)
+        keeper = SessionKeeper(
+            sessions=svc,
+            guard=guard,
+            policy=KeeperPolicy(),
+            utc_now=now,
+            outcomes=out,
+            recovery_store=rec,
+            budget=budget,
+            readiness_probe=lambda p: ProviderReadiness(provider=p, missing=()),
+        )
+        rec.request(
+            "ft",
+            generation_id=svc.recovery_generation("ft"),
+            url=ARTICLE_URL,
+            incident_id=None,
+            diagnostic_id="initial",
+            session_required=True,
+        )
+        return t, adapter, controls, rec, budget, keeper
+
+    # Case 1: Interactive sign-in opens right before require_maintenance().
+    t1, adapter1, controls1, rec1, budget1, keeper1 = _build(tmp_path / "prelogin")
+    orig_req = controls1.require_maintenance
+    fired = [False]
+
+    def race_req(*args, **kwargs):
+        if not fired[0]:
+            fired[0] = True
+            controls1.begin("ft")
+        return orig_req(*args, **kwargs)
+
+    controls1.require_maintenance = race_req  # type: ignore[method-assign]
+    first1 = keeper1.keep("ft", allow_credential_mint=True, recovery_only=True)
+    assert first1.action is KeeperAction.COOLDOWN
+    assert first1.reason_code == "connection_interactive"
+    state1 = rec1.load("ft")
+    assert state1 is not None
+    assert state1.health.attempts == 0
+    assert state1.reconciliation_started is False
+    assert adapter1.rehydrate_calls == 0
+    assert adapter1.calls == 0
+    assert budget1.attempts_today("ft") == 0
+
+    t1[0] += timedelta(minutes=21)
+    second1 = keeper1.keep("ft", allow_credential_mint=True, recovery_only=True)
+    assert second1.action is KeeperAction.RENEWED
+    assert second1.recovery is not None
+    assert second1.recovery.status is RecoveryStatus.SUCCEEDED
+
+    # Case 2: Interactive sign-in opens during credential readiness probe.
+    _, adapter2, controls2, _, budget2, keeper2 = _build(tmp_path / "creds")
+    orig_probe = keeper2._readiness_probe
+    probed = [False]
+
+    def race_probe(provider: str):
+        readiness = orig_probe(provider)
+        if not probed[0]:
+            probed[0] = True
+            controls2.begin(provider)
+        return readiness
+
+    keeper2._readiness_probe = race_probe  # type: ignore[method-assign]
+    first2 = keeper2.keep("ft", allow_credential_mint=True, recovery_only=True)
+    assert first2.action is KeeperAction.COOLDOWN
+    assert first2.reason_code == "connection_interactive"
+    assert adapter2.calls == 0
+    assert budget2.attempts_today("ft") == 0
+
+
+def test_propagated_guard_busy_after_publication_preserves_verified_proof_and_backoff(
+    tmp_path,
+):
+    from test_ft_account_action import ARTICLE_URL, Http
+    from test_provider_guard import _identity
+    from test_sessions import FakeAdapter, _cookie_payload, _store
+
+    from newsclip.extraction import TrafilaturaExtractor
+    from newsclip.keeper_outcomes import KeeperOutcomeStore
+    from newsclip.models import ProviderReadiness, RecoveryStatus
+    from newsclip.provider_check import ProviderCheckFailure, ProviderCheckResult
+    from newsclip.provider_guard import ProviderGuard, ProviderGuardStore
+    from newsclip.providers import ProviderRegistry
+    from newsclip.providers.ft import FTProvider
+    from newsclip.recovery import RecoveryStore
+    from newsclip.service import NewsclipService
+
+    t = [NOW]
+
+    def now() -> datetime:
+        return t[0]
+
+    adapter = FakeAdapter(profile=tmp_path / "profiles/ft/default")
+    sessions = _store(tmp_path / "state", clock=now, adapter=adapter)
+    sessions.connection_controls.initialize("ft")
+    sessions.import_cookies("ft", _cookie_payload())
+    t[0] += timedelta(minutes=1)
+    rec = RecoveryStore(tmp_path / "rec", utc_now=now)
+    out = KeeperOutcomeStore(tmp_path / "out", utc_now=now)
+    reg = ProviderRegistry((FTProvider(),))
+    gs = ProviderGuardStore(
+        tmp_path / "guard",
+        build_identity=_identity(),
+        utc_now=now,
+        lock_timeout_seconds=0.01,
+    )
+    guard = ProviderGuard(registry=reg, store=gs)
+    guard.run(
+        "ft",
+        lambda: ProviderCheckResult(
+            provider="ft", ok=False, failure=ProviderCheckFailure.SESSION_REQUIRED
+        ),
+    )
+    t[0] += timedelta(minutes=1)
+
+    svc = NewsclipService(
+        reg,
+        Http(),
+        TrafilaturaExtractor(),
+        sessions=sessions,
+        keeper_outcomes=out,
+        recovery_store=rec,
+        wall_clock=now,
+        session_evidence_target=guard.session_evidence_target,
+        on_session_verified=lambda p, h: guard.clear_session_evidence(p, hold_id=h),
+    )
+    login_calls: list[datetime] = []
+    real_login = svc.login
+
+    def counting_login(*args, **kwargs):
+        login_calls.append(t[0])
+        return real_login(*args, **kwargs)
+
+    svc.login = counting_login  # type: ignore[method-assign]
+    keeper = SessionKeeper(
+        sessions=svc,
+        guard=guard,
+        policy=KeeperPolicy(),
+        utc_now=now,
+        outcomes=out,
+        recovery_store=rec,
+        budget=CredentialBudget(tmp_path / "budget", utc_now=now),
+        readiness_probe=lambda p: ProviderReadiness(provider=p, missing=()),
+    )
+    rec.request(
+        "ft",
+        generation_id=svc.recovery_generation("ft"),
+        url=ARTICLE_URL,
+        incident_id=None,
+        diagnostic_id="initial",
+        session_required=True,
+    )
+
+    with gs.locked("ft"):
+        first = keeper.keep("ft", allow_credential_mint=True, recovery_only=True)
+    assert first.action is KeeperAction.COOLDOWN
+    assert first.reason_code == "provider_guard_busy"
+    state = rec.load("ft")
+    assert state is not None
+    assert state.health.attempts == 1
+    assert state.reconciliation_started is True
+    assert state.health.session_verified is True
+    assert state.verified_renewal_revision == 1
+    assert state.health.next_attempt_at == t[0] + timedelta(minutes=20)
+    assert len(login_calls) == 1
+
+    # At +1 minute, durable 20-minute backoff still prevents any replay.
+    t[0] += timedelta(minutes=1)
+    soon = keeper.keep("ft", allow_credential_mint=True, recovery_only=True)
+    assert soon.action is KeeperAction.COOLDOWN
+    assert len(login_calls) == 1
+
+    # At +21 minutes, superseded hold clears and reconciles without a second login.
+    t[0] += timedelta(minutes=21)
+    done = keeper.keep("ft", allow_credential_mint=True, recovery_only=True)
+    assert done.action is KeeperAction.CHECKED
+    assert done.recovery is not None
+    assert done.recovery.status is RecoveryStatus.SUCCEEDED
+    assert guard.peek("ft") is None
+    assert len(login_calls) == 1
+
+
+def test_article_dispatch_checks_interactive_and_never_replays_failed_exact_read(
+    tmp_path,
+):
+    from newsclip.connection_controls import ConnectionControls
+
+    # Subcase A: Sign-in opens during guard.peek() right before article read.
+    t1 = [NOW]
+    controls1 = ConnectionControls(tmp_path / "s1", clock=lambda: t1[0].timestamp())
+    controls1.initialize("ft", "default")
+    sessions1 = RecoverySessions(needs_credentials=False)
+    sessions1.connection_controls = controls1
+    sessions1.maintenance_blocker = controls1.maintenance_blocker  # type: ignore[attr-defined]
+    keeper1, _, store1, _, _ = _recovery_keeper(
+        tmp_path / "k1", sessions=sessions1, session_required=False
+    )
+    store1._now = lambda: t1[0]
+    keeper1._utc_now = lambda: t1[0]
+
+    orig_peek = keeper1._guard.peek
+    peeks = [0]
+
+    def racing_peek(provider: str):
+        res = orig_peek(provider)
+        peeks[0] += 1
+        if peeks[0] == 2:
+            controls1.begin(provider, "default")
+        return res
+
+    keeper1._guard.peek = racing_peek  # type: ignore[method-assign]
+    r1 = keeper1.keep("ft", allow_credential_mint=False, recovery_only=True)
+    assert r1.action is KeeperAction.COOLDOWN
+    assert r1.reason_code == "connection_interactive"
+    assert sessions1.article_checks == []
+    rec1 = store1.load("ft")
+    assert rec1 is not None
+    assert rec1.health.attempts == 0
+
+    t1[0] = NOW + timedelta(minutes=21)
+    r1_done = keeper1.keep("ft", allow_credential_mint=False, recovery_only=True)
+    assert r1_done.action is KeeperAction.CHECKED
+    assert len(sessions1.article_checks) == 1
+
+    # Subcase B: Dispatched exact-URL read fails with session loss, then sign-in
+    # defers recovery; without a new generation, the exact read is not replayed.
+    t2 = [NOW]
+    controls2 = ConnectionControls(tmp_path / "s2", clock=lambda: t2[0].timestamp())
+    controls2.initialize("ft", "default")
+    sessions2 = RecoverySessions(needs_credentials=False)
+    sessions2.connection_controls = controls2
+    sessions2.maintenance_blocker = controls2.maintenance_blocker  # type: ignore[attr-defined]
+
+    def fail_then_interactive(provider: str, url: str) -> None:
+        sessions2.article_checks.append(url)
+        controls2.begin(provider, "default")
+        raise SessionRequiredError("session_required")
+
+    sessions2.verify_recovery_article = fail_then_interactive  # type: ignore[method-assign]
+    keeper2, _, store2, _, _ = _recovery_keeper(
+        tmp_path / "k2", sessions=sessions2, session_required=False
+    )
+    store2._now = lambda: t2[0]
+    keeper2._utc_now = lambda: t2[0]
+
+    r2 = keeper2.keep("ft", allow_credential_mint=False, recovery_only=True)
+    assert r2.action is KeeperAction.COOLDOWN
+    assert r2.reason_code == "connection_interactive"
+    assert len(sessions2.article_checks) == 1
+    rec2 = store2.load("ft")
+    assert rec2 is not None
+    assert rec2.article_dispatched is True
+
+    t2[0] = NOW + timedelta(minutes=21)
+    r2_next = keeper2.keep("ft", allow_credential_mint=False, recovery_only=True)
+    assert r2_next.action is KeeperAction.CHECK_FAILED
+    assert r2_next.reason_code == "session_required"
+    assert len(sessions2.article_checks) == 1
+
+
+def test_unstarted_failed_read_retry_defers_without_consuming_extra_attempt(tmp_path):
+    from newsclip.connection_controls import ConnectionControls
+    from newsclip.models import RecoveryStatus
+
+    t = [NOW]
+    controls = ConnectionControls(tmp_path / "sessions", clock=lambda: t[0].timestamp())
+    controls.initialize("ft", "default")
+    sessions = RecoverySessions(needs_credentials=False)
+    sessions.connection_controls = controls
+    sessions.maintenance_blocker = controls.maintenance_blocker  # type: ignore[attr-defined]
+    keeper, _, store, _, _ = _recovery_keeper(
+        tmp_path, sessions=sessions, session_required=False
+    )
+    store._now = lambda: t[0]
+    keeper._utc_now = lambda: t[0]
+
+    with store.operation("ft"):
+        claimed = store.claim("ft", "first")
+        assert claimed is not None
+        store.finish(claimed, reason="read_timeout")
+
+    t[0] = NOW + timedelta(minutes=21)
+    orig_claim_retry = store.claim_read_retry
+    raced = [False]
+
+    def racing_claim_retry(provider: str, diagnostic_id: str | None):
+        res = orig_claim_retry(provider, diagnostic_id)
+        if not raced[0]:
+            raced[0] = True
+            controls.begin(provider, "default")
+        return res
+
+    store.claim_read_retry = racing_claim_retry  # type: ignore[method-assign]
+    deferred = keeper.keep("ft", allow_credential_mint=False, recovery_only=True)
+    assert deferred.action is KeeperAction.COOLDOWN
+    assert deferred.reason_code == "connection_interactive"
+    state = store.load("ft")
+    assert state is not None
+    assert state.health.status is RecoveryStatus.FAILED
+    assert state.health.reason == "read_timeout"
+    assert state.health.attempts == 1
+    assert state.health.episode_attempts == 1
+    assert state.health.next_attempt_at is not None
+    assert state.health.next_attempt_at > t[0]
+    assert sessions.article_checks == []
+
+    t[0] += timedelta(minutes=21)
+    retried = keeper.keep("ft", allow_credential_mint=False, recovery_only=True)
+    assert retried.action is KeeperAction.CHECKED
+    assert retried.recovery is not None
+    assert retried.recovery.status is RecoveryStatus.SUCCEEDED
+    assert retried.recovery.attempts == 2
+    assert len(sessions.article_checks) == 1
+
+
+def test_deferred_hold_clear_revalidates_proof_and_disconnect_under_guard_lock(
+    tmp_path,
+):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+    from time import sleep
+
+    from test_ft_account_action import ARTICLE_URL, Http
+    from test_provider_guard import _identity
+    from test_renewal_ordering import failure
+    from test_sessions import FakeAdapter, InconclusiveRecipe, _cookie_payload, _store
+
+    from newsclip.errors import ProviderTransportError
+    from newsclip.extraction import TrafilaturaExtractor
+    from newsclip.keeper_outcomes import KeeperOutcomeStore
+    from newsclip.models import ProviderReadiness
+    from newsclip.provider_check import ProviderCheckFailure, ProviderCheckResult
+    from newsclip.provider_guard import ProviderGuard, ProviderGuardStore
+    from newsclip.providers import ProviderRegistry
+    from newsclip.providers.ft import FTProvider
+    from newsclip.recovery import RecoveryStore
+    from newsclip.service import NewsclipService
+
+    for scenario in ("superseded", "unresolved", "disconnected"):
+        t = [NOW]
+
+        def now(clock=t) -> datetime:
+            return clock[0]
+
+        root = tmp_path / scenario
+        adapter = FakeAdapter(profile=root / "profiles/ft/default")
+        sessions = _store(root / "state", clock=now, adapter=adapter)
+        controls = sessions.connection_controls
+        controls.initialize("ft")
+        sessions.import_cookies("ft", _cookie_payload())
+        t[0] += timedelta(minutes=1)
+        rec = RecoveryStore(root / "rec", utc_now=now)
+        out = KeeperOutcomeStore(root / "out", utc_now=now)
+        reg = ProviderRegistry((FTProvider(),))
+        gs = ProviderGuardStore(
+            root / "guard",
+            build_identity=_identity(),
+            utc_now=now,
+            lock_timeout_seconds=0.01,
+        )
+        guard = ProviderGuard(registry=reg, store=gs)
+        guard.run(
+            "ft",
+            lambda: ProviderCheckResult(
+                provider="ft", ok=False, failure=ProviderCheckFailure.SESSION_REQUIRED
+            ),
+        )
+        t[0] += timedelta(minutes=1)
+        http = Http()
+        svc = NewsclipService(
+            reg,
+            http,
+            TrafilaturaExtractor(),
+            sessions=sessions,
+            keeper_outcomes=out,
+            recovery_store=rec,
+            wall_clock=now,
+            session_evidence_target=guard.session_evidence_target,
+            on_session_verified=lambda p, h, g=guard: g.clear_session_evidence(
+                p, hold_id=h
+            ),
+        )
+        keeper = SessionKeeper(
+            sessions=svc,
+            guard=guard,
+            policy=KeeperPolicy(),
+            utc_now=now,
+            outcomes=out,
+            recovery_store=rec,
+            budget=CredentialBudget(root / "budget", utc_now=now),
+            readiness_probe=lambda p: ProviderReadiness(provider=p, missing=()),
+        )
+        rec.request(
+            "ft",
+            generation_id=svc.recovery_generation("ft"),
+            url=ARTICLE_URL,
+            incident_id=None,
+            diagnostic_id="initial",
+            session_required=True,
+        )
+
+        # Initial cycle verifies session but hits guard lock contention.
+        with gs.locked("ft"):
+            first = keeper.keep("ft", allow_credential_mint=True, recovery_only=True)
+        assert first.action is KeeperAction.COOLDOWN
+        assert first.reason_code == "provider_guard_busy"
+        assert guard.peek("ft") is not None
+
+        t[0] += timedelta(minutes=21)
+        gs._lock_timeout_seconds = 3.0
+        entered = Event()
+        orig_clear = guard.clear_session_evidence
+
+        def wrapped_clear(*args, _orig=orig_clear, _ev=entered, **kwargs):
+            _ev.set()
+            return _orig(*args, **kwargs)
+
+        guard.clear_session_evidence = wrapped_clear  # type: ignore[method-assign]
+        with ThreadPoolExecutor(1) as pool:
+            with gs.locked("ft"):
+                future = pool.submit(
+                    keeper.keep, "ft", allow_credential_mint=True, recovery_only=True
+                )
+                assert entered.wait(3)
+                sleep(0.02)
+                assert not future.done()
+                if scenario == "superseded":
+                    out.record(failure(out.issue_observation("ft")), max_age_hours=12)
+                elif scenario == "unresolved":
+                    sessions._recipes["ft"] = InconclusiveRecipe()
+                    with pytest.raises(ProviderTransportError):
+                        svc.login("ft", allow_credential_mint=False)
+                else:
+                    controls.disconnected("ft", revision=controls.suspend("ft"))
+            result = future.result(timeout=4)
+
+        assert guard.peek("ft") is not None
+        assert http.calls == []
+        if scenario == "disconnected":
+            assert result.action is KeeperAction.OPERATOR_ACTION_REQUIRED
+            assert result.recovery is not None
+            assert result.recovery.reason == "account_action"
+        else:
+            assert result.action is KeeperAction.HELD
+
+
+def test_credential_budget_reserve_rechecks_interactive_under_budget_lock(tmp_path):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+    from time import sleep
+
+    from test_ft_account_action import ARTICLE_URL, Http
+    from test_provider_guard import _identity
+    from test_sessions import FakeAdapter, _store
+
+    from newsclip.extraction import TrafilaturaExtractor
+    from newsclip.keeper_outcomes import KeeperOutcomeStore
+    from newsclip.models import ProviderReadiness
+    from newsclip.provider_guard import ProviderGuard, ProviderGuardStore
+    from newsclip.providers import ProviderRegistry
+    from newsclip.providers.ft import FTProvider
+    from newsclip.recovery import RecoveryStore
+    from newsclip.service import NewsclipService
+
+    t = [NOW]
+    adapter = FakeAdapter(profile=tmp_path / "profiles/ft/default")
+    sessions = _store(tmp_path / "state", clock=lambda: t[0], adapter=adapter)
+    controls = sessions.connection_controls
+    controls.initialize("ft")
+    t[0] += timedelta(minutes=1)
+    rec = RecoveryStore(tmp_path / "rec", utc_now=lambda: t[0])
+    out = KeeperOutcomeStore(tmp_path / "out", utc_now=lambda: t[0])
+    reg = ProviderRegistry((FTProvider(),))
+    guard = ProviderGuard(
+        registry=reg,
+        store=ProviderGuardStore(
+            tmp_path / "guard", build_identity=_identity(), utc_now=lambda: t[0]
+        ),
+    )
+    svc = NewsclipService(
+        reg,
+        Http(),
+        TrafilaturaExtractor(),
+        sessions=sessions,
+        keeper_outcomes=out,
+        recovery_store=rec,
+        wall_clock=lambda: t[0],
+    )
+    budget = CredentialBudget(tmp_path / "budget", utc_now=lambda: t[0])
+    keeper = SessionKeeper(
+        sessions=svc,
+        guard=guard,
+        policy=KeeperPolicy(),
+        utc_now=lambda: t[0],
+        outcomes=out,
+        recovery_store=rec,
+        budget=budget,
+        readiness_probe=lambda p: ProviderReadiness(provider=p, missing=()),
+    )
+    rec.request(
+        "ft",
+        generation_id=svc.recovery_generation("ft"),
+        url=ARTICLE_URL,
+        incident_id=None,
+        diagnostic_id="initial",
+        session_required=True,
+    )
+
+    entered = Event()
+    orig_reserve = budget.reserve
+
+    def wrapped_reserve(*args, **kwargs):
+        entered.set()
+        return orig_reserve(*args, **kwargs)
+
+    budget.reserve = wrapped_reserve  # type: ignore[method-assign]
+    with ThreadPoolExecutor(1) as pool:
+        with budget._locked("ft"):
+            future = pool.submit(
+                keeper.keep, "ft", allow_credential_mint=True, recovery_only=True
+            )
+            assert entered.wait(3)
+            sleep(0.02)
+            assert not future.done()
+            controls.begin("ft")
+        result = future.result(timeout=4)
+
+    assert result.action is KeeperAction.COOLDOWN
+    assert result.reason_code == "connection_interactive"
+    assert budget.attempts_today("ft") == 0
+    assert adapter.calls == 0
+
+
+def test_article_dispatch_rechecks_interactive_under_recovery_lock(tmp_path):
+    from concurrent.futures import ThreadPoolExecutor
+    from contextlib import ExitStack
+    from threading import Event
+    from time import sleep
+
+    from newsclip.connection_controls import ConnectionControls
+
+    for session_required in (False, True):
+        root = tmp_path / ("post" if session_required else "pre")
+        t = [NOW]
+
+        def clock_ts(clock=t) -> float:
+            return clock[0].timestamp()
+
+        def clock_now(clock=t) -> datetime:
+            return clock[0]
+
+        controls = ConnectionControls(root / "sessions", clock=clock_ts)
+        controls.initialize("ft", "default")
+        sessions = RecoverySessions(needs_credentials=False)
+        sessions.connection_controls = controls
+        sessions.maintenance_blocker = controls.maintenance_blocker  # type: ignore[attr-defined]
+        keeper, _, store, _, _ = _recovery_keeper(
+            root, sessions=sessions, session_required=session_required
+        )
+        store._now = clock_now
+        keeper._utc_now = clock_now
+
+        entered = Event()
+        with ExitStack() as stack, ThreadPoolExecutor(1) as pool:
+            hook_attr = "session_verified" if session_required else "claim"
+            orig_hook = getattr(store, hook_attr)
+
+            def acquire_lock_after(*args, _orig=orig_hook, _store=store, **kwargs):
+                value = _orig(*args, **kwargs)
+                stack.enter_context(_store._locked("ft"))
+                return value
+
+            setattr(store, hook_attr, acquire_lock_after)
+            orig_mark = store.mark_article_dispatched
+
+            def wrapped_mark(*args, _orig=orig_mark, _ev=entered, **kwargs):
+                _ev.set()
+                return _orig(*args, **kwargs)
+
+            store.mark_article_dispatched = wrapped_mark  # type: ignore[method-assign]
+            future = pool.submit(
+                keeper.keep, "ft", allow_credential_mint=True, recovery_only=True
+            )
+            assert entered.wait(3)
+            sleep(0.02)
+            assert not future.done()
+            controls.begin("ft", "default")
+            stack.close()
+            result = future.result(timeout=4)
+
+        assert result.action is KeeperAction.COOLDOWN
+        assert result.reason_code == "connection_interactive"
+        assert sessions.article_checks == []
+        state = store.load("ft")
+        assert state is not None
+        assert state.article_dispatched is False
+        if session_required:
+            assert state.health.session_verified is True
+            assert state.health.attempts == 1
+        else:
+            assert state.health.attempts == 0
+
+
+def test_historical_session_verified_does_not_count_as_fresh_dispatch_on_read_retry(
+    tmp_path,
+):
+    from newsclip.connection_controls import ConnectionControls
+    from newsclip.errors import ProviderTransportError, TransportFailure
+    from newsclip.models import RecoveryStatus
+
+    t = [NOW]
+    controls = ConnectionControls(tmp_path / "sessions", clock=lambda: t[0].timestamp())
+    controls.initialize("ft", "default")
+    sessions = RecoverySessions(needs_credentials=False)
+    sessions.connection_controls = controls
+    sessions.maintenance_blocker = controls.maintenance_blocker  # type: ignore[attr-defined]
+    fail_once = [True]
+    orig_verify = sessions.verify_recovery_article
+
+    def flaky_verify(provider: str, url: str) -> None:
+        if fail_once[0]:
+            fail_once[0] = False
+            sessions.article_checks.append(url)
+            raise ProviderTransportError(
+                "fixture timeout", category=TransportFailure.TIMEOUT
+            )
+        orig_verify(provider, url)
+
+    sessions.verify_recovery_article = flaky_verify  # type: ignore[method-assign]
+    keeper, _, store, _, _ = _recovery_keeper(
+        tmp_path, sessions=sessions, session_required=True
+    )
+    store._now = lambda: t[0]
+    keeper._utc_now = lambda: t[0]
+
+    first = keeper.keep("ft", allow_credential_mint=False, recovery_only=True)
+    assert first.action is KeeperAction.CHECK_FAILED
+    assert first.reason_code == "read_timeout"
+    state1 = store.load("ft")
+    assert state1 is not None
+    assert state1.health.session_verified is True
+    assert state1.health.attempts == 1
+
+    # Interactive sign-in opens right before read retry dispatches.
+    t[0] += timedelta(minutes=21)
+    orig_peek = keeper._guard.peek
+    peeks = [0]
+
+    def racing_peek(provider: str):
+        res = orig_peek(provider)
+        peeks[0] += 1
+        if peeks[0] == 2:
+            controls.begin(provider, "default")
+        return res
+
+    keeper._guard.peek = racing_peek  # type: ignore[method-assign]
+    deferred = keeper.keep("ft", allow_credential_mint=False, recovery_only=True)
+    assert deferred.action is KeeperAction.COOLDOWN
+    assert deferred.reason_code == "connection_interactive"
+    state2 = store.load("ft")
+    assert state2 is not None
+    assert state2.health.status is RecoveryStatus.FAILED
+    assert state2.health.attempts == 1
+    assert len(sessions.article_checks) == 1
+
+    # Once interactive sign-in ends, retry succeeds on attempt 2 (not 3).
+    t[0] += timedelta(minutes=21)
+    keeper._guard.peek = orig_peek  # type: ignore[method-assign]
+    done = keeper.keep("ft", allow_credential_mint=False, recovery_only=True)
+    assert done.action is KeeperAction.CHECKED
+    assert done.recovery is not None
+    assert done.recovery.status is RecoveryStatus.SUCCEEDED
+    assert done.recovery.attempts == 2
+    assert len(sessions.article_checks) == 2
+
+
+def test_defer_before_dispatch_restores_expired_window_started_at(tmp_path):
+    from newsclip.connection_controls import ConnectionControls
+    from newsclip.models import RecoveryStatus
+
+    t = [NOW]
+    controls = ConnectionControls(tmp_path / "sessions", clock=lambda: t[0].timestamp())
+    controls.initialize("ft", "default")
+    sessions = RecoverySessions(needs_credentials=False)
+    sessions.connection_controls = controls
+    sessions.maintenance_blocker = controls.maintenance_blocker  # type: ignore[attr-defined]
+    keeper, _, store, _, _ = _recovery_keeper(
+        tmp_path, sessions=sessions, session_required=False
+    )
+    store._now = lambda: t[0]
+    keeper._utc_now = lambda: t[0]
+
+    # Spend all 3 daily attempts in the first window, ending in a retryable failure.
+    for idx in range(2):
+        with store.operation("ft"):
+            claimed = store.claim("ft", f"prior-{idx}")
+            assert claimed is not None
+            store.finish(claimed, reason=None, article_verified=True)
+        t[0] += timedelta(minutes=21)
+        store.request(
+            "ft",
+            generation_id=sessions.recovery_generation("ft"),
+            url="https://www.ft.com/content/recovery-target",
+            incident_id=None,
+            diagnostic_id=f"next-{idx}",
+            session_required=False,
+        )
+    with store.operation("ft"):
+        claimed = store.claim("ft", "third")
+        assert claimed is not None
+        store.finish(claimed, reason="read_timeout")
+
+    # After 25h the old window has expired; interactive sign-in interrupts the claim.
+    t[0] += timedelta(hours=25)
+    orig_claim_retry = store.claim_read_retry
+    raced = [False]
+
+    def racing_claim_retry(provider: str, diagnostic_id: str | None):
+        res = orig_claim_retry(provider, diagnostic_id)
+        if not raced[0]:
+            raced[0] = True
+            controls.begin(provider, "default")
+        return res
+
+    store.claim_read_retry = racing_claim_retry  # type: ignore[method-assign]
+    deferred = keeper.keep("ft", allow_credential_mint=False, recovery_only=True)
+    assert deferred.action is KeeperAction.COOLDOWN
+    assert deferred.reason_code == "connection_interactive"
+    state = store.load("ft")
+    assert state is not None
+    assert state.health.attempts == 3
+    assert state.health.budget_reset_at < t[0]
+
+    # Once interactive sign-in closes, the expired window rolls and recovery succeeds.
+    t[0] += timedelta(minutes=21)
+    done = keeper.keep("ft", allow_credential_mint=False, recovery_only=True)
+    assert done.action is KeeperAction.CHECKED
+    assert done.recovery is not None
+    assert done.recovery.status is RecoveryStatus.SUCCEEDED
+    assert done.recovery.attempts == 1
+    assert len(sessions.article_checks) == 1
+
+
+def test_immediate_hold_clear_revalidates_proof_disconnect_and_interactive_under_lock(
+    tmp_path, monkeypatch
+):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+    from time import sleep
+
+    from test_ft_account_action import ARTICLE_URL, Http
+    from test_provider_guard import _identity
+    from test_renewal_ordering import failure
+    from test_sessions import FakeAdapter, _cookie_payload, _store
+
+    from newsclip import composition
+    from newsclip.extraction import TrafilaturaExtractor
+    from newsclip.keeper_outcomes import KeeperOutcomeStore
+    from newsclip.models import ProviderReadiness, RecoveryStatus
+    from newsclip.provider_check import ProviderCheckFailure, ProviderCheckResult
+    from newsclip.provider_guard import ProviderGuard, ProviderGuardStore
+    from newsclip.providers import ProviderRegistry
+    from newsclip.providers.ft import FTProvider
+    from newsclip.recovery import RecoveryStore
+    from newsclip.service import NewsclipService
+
+    for path_kind in ("service", "keeper"):
+        for scenario in ("superseded", "unresolved", "disconnected", "interactive"):
+            t = [NOW]
+
+            def now(clock=t) -> datetime:
+                return clock[0]
+
+            root = tmp_path / f"{path_kind}-{scenario}"
+            adapter = FakeAdapter(profile=root / "profiles/ft/default")
+            sessions = _store(root / "state", clock=now, adapter=adapter)
+            controls = sessions.connection_controls
+            controls.initialize("ft")
+            sessions.import_cookies("ft", _cookie_payload())
+            t[0] += timedelta(minutes=1)
+            rec = RecoveryStore(root / "rec", utc_now=now)
+            out = KeeperOutcomeStore(root / "out", utc_now=now)
+            reg = ProviderRegistry((FTProvider(),))
+            gs = ProviderGuardStore(
+                root / "guard",
+                build_identity=_identity(),
+                utc_now=now,
+                lock_timeout_seconds=3.0,
+            )
+            guard = ProviderGuard(registry=reg, store=gs)
+            monkeypatch.setattr(composition, "build_provider_guard", lambda g=guard: g)
+            guard.run(
+                "ft",
+                lambda: ProviderCheckResult(
+                    provider="ft",
+                    ok=False,
+                    failure=ProviderCheckFailure.SESSION_REQUIRED,
+                ),
+            )
+            t[0] += timedelta(minutes=1)
+            http = Http()
+            svc = NewsclipService(
+                reg,
+                http,
+                TrafilaturaExtractor(),
+                sessions=sessions,
+                keeper_outcomes=out,
+                recovery_store=rec,
+                wall_clock=now,
+                session_evidence_target=composition._session_evidence_target,
+                on_session_verified=(
+                    composition._clear_session_evidence_hold
+                    if path_kind == "service"
+                    else None
+                ),
+            )
+            keeper = SessionKeeper(
+                sessions=svc,
+                guard=guard,
+                policy=KeeperPolicy(),
+                utc_now=now,
+                outcomes=out,
+                recovery_store=rec,
+                budget=CredentialBudget(root / "budget", utc_now=now),
+                readiness_probe=lambda p: ProviderReadiness(provider=p, missing=()),
+            )
+            rec.request(
+                "ft",
+                generation_id=svc.recovery_generation("ft"),
+                url=ARTICLE_URL,
+                incident_id=None,
+                diagnostic_id="initial",
+                session_required=True,
+            )
+
+            entered = Event()
+            orig_clear = guard.clear_session_evidence
+
+            def wrapped_clear(*args, _orig=orig_clear, _ev=entered, **kwargs):
+                _ev.set()
+                return _orig(*args, **kwargs)
+
+            guard.clear_session_evidence = wrapped_clear  # type: ignore[method-assign]
+            with ThreadPoolExecutor(1) as pool:
+                with gs.locked("ft"):
+                    future = pool.submit(
+                        keeper.keep,
+                        "ft",
+                        allow_credential_mint=True,
+                        recovery_only=True,
+                    )
+                    assert entered.wait(3)
+                    sleep(0.02)
+                    assert not future.done()
+                    if scenario == "superseded":
+                        out.record(
+                            failure(out.issue_observation("ft")), max_age_hours=12
+                        )
+                    elif scenario == "unresolved":
+                        out.issue_observation("ft")
+                    elif scenario == "disconnected":
+                        controls.disconnected("ft", revision=controls.suspend("ft"))
+                    else:
+                        controls.begin("ft")
+                result = future.result(timeout=4)
+
+            assert guard.peek("ft") is not None
+            assert http.calls == []
+            if scenario == "interactive":
+                assert result.action is KeeperAction.COOLDOWN
+                assert result.reason_code == "connection_interactive"
+                saved = rec.load("ft")
+                assert saved is not None
+                assert saved.health.status is RecoveryStatus.PENDING
+                assert saved.health.session_verified is True
+                assert saved.verified_renewal_revision == 1
+                assert saved.verified_hold_id is not None
+            elif scenario == "disconnected":
+                assert result.action is KeeperAction.OPERATOR_ACTION_REQUIRED
+                assert result.reason_code == "connection_disconnected"
+
+
+def test_closing_interactive_window_after_article_dispatch_denial_still_defers(
+    tmp_path,
+):
+    from newsclip.connection_controls import ConnectionControls
+    from newsclip.models import RecoveryStatus
+
+    for session_required in (False, True):
+        root = tmp_path / ("post" if session_required else "pre")
+        t = [NOW]
+
+        def clock_ts(clock=t) -> float:
+            return clock[0].timestamp()
+
+        def clock_now(clock=t) -> datetime:
+            return clock[0]
+
+        controls = ConnectionControls(root / "sessions", clock=clock_ts)
+        controls.initialize("ft", "default")
+        sessions = RecoverySessions(needs_credentials=False)
+        sessions.connection_controls = controls
+        sessions.maintenance_blocker = controls.maintenance_blocker  # type: ignore[attr-defined]
+        keeper, _, store, _, _ = _recovery_keeper(
+            root, sessions=sessions, session_required=session_required
+        )
+        store._now = clock_now
+        keeper._utc_now = clock_now
+
+        orig_mark = store.mark_article_dispatched
+        raced = [False]
+
+        def open_then_cancel(*args, _orig=orig_mark, _raced=raced, _c=controls, **kw):
+            if not _raced[0]:
+                _raced[0] = True
+                allow = kw["allow"]
+
+                def racing_allow() -> bool:
+                    rev = _c.begin("ft", "default")
+                    verdict = allow()
+                    assert verdict is False
+                    _c.cancel("ft", "default", rev)
+                    return verdict
+
+                return _orig(*args, allow=racing_allow)
+            return _orig(*args, **kw)
+
+        store.mark_article_dispatched = open_then_cancel  # type: ignore[method-assign]
+        deferred = keeper.keep("ft", allow_credential_mint=True, recovery_only=True)
+        assert deferred.action is KeeperAction.COOLDOWN
+        assert deferred.reason_code == "connection_interactive"
+        assert sessions.article_checks == []
+        state = store.load("ft")
+        assert state is not None
+        assert state.health.status is RecoveryStatus.PENDING
+        assert state.article_dispatched is False
+        assert state.health.attempts == (1 if session_required else 0)
+
+        t[0] += timedelta(minutes=21)
+        done = keeper.keep("ft", allow_credential_mint=True, recovery_only=True)
+        assert done.action is KeeperAction.CHECKED
+        assert done.recovery is not None
+        assert done.recovery.status is RecoveryStatus.SUCCEEDED
+        assert len(sessions.article_checks) == 1
+
+
+def test_immediate_hold_clear_retains_interactive_denial_when_window_closes(
+    tmp_path, monkeypatch
+):
+    from test_ft_account_action import ARTICLE_URL, Http
+    from test_provider_guard import _identity
+    from test_sessions import FakeAdapter, _cookie_payload, _store
+
+    from newsclip import composition
+    from newsclip.extraction import TrafilaturaExtractor
+    from newsclip.keeper_outcomes import KeeperOutcomeStore
+    from newsclip.models import ProviderReadiness, RecoveryStatus
+    from newsclip.provider_check import ProviderCheckFailure, ProviderCheckResult
+    from newsclip.provider_guard import ProviderGuard, ProviderGuardStore
+    from newsclip.providers import ProviderRegistry
+    from newsclip.providers.ft import FTProvider
+    from newsclip.recovery import RecoveryStore
+    from newsclip.service import NewsclipService
+
+    t = [NOW]
+
+    def now() -> datetime:
+        return t[0]
+
+    adapter = FakeAdapter(profile=tmp_path / "profiles/ft/default")
+    sessions = _store(tmp_path / "state", clock=now, adapter=adapter)
+    controls = sessions.connection_controls
+    controls.initialize("ft")
+    sessions.import_cookies("ft", _cookie_payload())
+    t[0] += timedelta(minutes=1)
+    rec = RecoveryStore(tmp_path / "rec", utc_now=now)
+    out = KeeperOutcomeStore(tmp_path / "out", utc_now=now)
+    reg = ProviderRegistry((FTProvider(),))
+    gs = ProviderGuardStore(
+        tmp_path / "guard",
+        build_identity=_identity(),
+        utc_now=now,
+        lock_timeout_seconds=3.0,
+    )
+    guard = ProviderGuard(registry=reg, store=gs)
+    monkeypatch.setattr(composition, "build_provider_guard", lambda: guard)
+    guard.run(
+        "ft",
+        lambda: ProviderCheckResult(
+            provider="ft",
+            ok=False,
+            failure=ProviderCheckFailure.SESSION_REQUIRED,
+        ),
+    )
+    t[0] += timedelta(minutes=1)
+    http = Http()
+    svc = NewsclipService(
+        reg,
+        http,
+        TrafilaturaExtractor(),
+        sessions=sessions,
+        keeper_outcomes=out,
+        recovery_store=rec,
+        wall_clock=now,
+        session_evidence_target=composition._session_evidence_target,
+        on_session_verified=None,
+    )
+    keeper = SessionKeeper(
+        sessions=svc,
+        guard=guard,
+        policy=KeeperPolicy(),
+        utc_now=now,
+        outcomes=out,
+        recovery_store=rec,
+        budget=CredentialBudget(tmp_path / "budget", utc_now=now),
+        readiness_probe=lambda p: ProviderReadiness(provider=p, missing=()),
+    )
+    rec.request(
+        "ft",
+        generation_id=svc.recovery_generation("ft"),
+        url=ARTICLE_URL,
+        incident_id=None,
+        diagnostic_id="initial",
+        session_required=True,
+    )
+
+    orig_clear = guard.clear_session_evidence
+    raced = [False]
+
+    def open_then_cancel_during_clear(provider, *, hold_id, should_clear=None):
+        if not raced[0] and should_clear is not None:
+            raced[0] = True
+
+            def racing_should_clear(current_hold):
+                rev = controls.begin(provider)
+                verdict = should_clear(current_hold)
+                assert verdict is False
+                controls.cancel(provider, "default", rev)
+                return verdict
+
+            return orig_clear(
+                provider, hold_id=hold_id, should_clear=racing_should_clear
+            )
+        return orig_clear(provider, hold_id=hold_id, should_clear=should_clear)
+
+    guard.clear_session_evidence = open_then_cancel_during_clear  # type: ignore[method-assign]
+    deferred = keeper.keep("ft", allow_credential_mint=True, recovery_only=True)
+    assert deferred.action is KeeperAction.COOLDOWN
+    assert deferred.reason_code == "connection_interactive"
+    assert guard.peek("ft") is not None
+    assert http.calls == []
+    saved = rec.load("ft")
+    assert saved is not None
+    assert saved.health.status is RecoveryStatus.PENDING
+    assert saved.health.session_verified is True
+    assert saved.verified_renewal_revision == 1
+    assert saved.verified_hold_id is not None
+
+    # After backoff, deferred clearance clears the hold and reconciles read-only.
+    t[0] += timedelta(minutes=21)
+    done = keeper.keep("ft", allow_credential_mint=True, recovery_only=True)
+    assert done.action is KeeperAction.CHECKED
+    assert done.recovery is not None
+    assert done.recovery.status is RecoveryStatus.SUCCEEDED
+    assert guard.peek("ft") is None
+    assert len(http.calls) == 1
+
+
+@pytest.mark.parametrize("timing", ["precheck", "under_lock"])
+def test_immediate_hold_clear_retains_interactive_when_cancelled_after_status_read(
+    tmp_path, monkeypatch, timing
+):
+    from test_ft_account_action import ARTICLE_URL, Http
+    from test_provider_guard import _identity
+    from test_sessions import FakeAdapter, _cookie_payload, _store
+
+    from newsclip import composition
+    from newsclip.extraction import TrafilaturaExtractor
+    from newsclip.keeper_outcomes import KeeperOutcomeStore
+    from newsclip.models import ProviderReadiness, RecoveryStatus
+    from newsclip.provider_check import ProviderCheckFailure, ProviderCheckResult
+    from newsclip.provider_guard import ProviderGuard, ProviderGuardStore
+    from newsclip.providers import ProviderRegistry
+    from newsclip.providers.ft import FTProvider
+    from newsclip.recovery import RecoveryStore
+    from newsclip.service import NewsclipService
+
+    t = [NOW]
+
+    def now() -> datetime:
+        return t[0]
+
+    adapter = FakeAdapter(profile=tmp_path / "profiles/ft/default")
+    sessions = _store(tmp_path / "state", clock=now, adapter=adapter)
+    controls = sessions.connection_controls
+    controls.initialize("ft")
+    sessions.import_cookies("ft", _cookie_payload())
+    t[0] += timedelta(minutes=1)
+    rec = RecoveryStore(tmp_path / "rec", utc_now=now)
+    out = KeeperOutcomeStore(tmp_path / "out", utc_now=now)
+    reg = ProviderRegistry((FTProvider(),))
+    gs = ProviderGuardStore(
+        tmp_path / "guard",
+        build_identity=_identity(),
+        utc_now=now,
+        lock_timeout_seconds=3.0,
+    )
+    guard = ProviderGuard(registry=reg, store=gs)
+    monkeypatch.setattr(composition, "build_provider_guard", lambda: guard)
+    guard.run(
+        "ft",
+        lambda: ProviderCheckResult(
+            provider="ft",
+            ok=False,
+            failure=ProviderCheckFailure.SESSION_REQUIRED,
+        ),
+    )
+    t[0] += timedelta(minutes=1)
+    http = Http()
+    svc = NewsclipService(
+        reg,
+        http,
+        TrafilaturaExtractor(),
+        sessions=sessions,
+        keeper_outcomes=out,
+        recovery_store=rec,
+        wall_clock=now,
+        session_evidence_target=composition._session_evidence_target,
+        on_session_verified=None,
+    )
+    keeper = SessionKeeper(
+        sessions=svc,
+        guard=guard,
+        policy=KeeperPolicy(),
+        utc_now=now,
+        outcomes=out,
+        recovery_store=rec,
+        budget=CredentialBudget(tmp_path / "budget", utc_now=now),
+        readiness_probe=lambda p: ProviderReadiness(provider=p, missing=()),
+    )
+    rec.request(
+        "ft",
+        generation_id=svc.recovery_generation("ft"),
+        url=ARTICLE_URL,
+        incident_id=None,
+        diagnostic_id="initial",
+        session_required=True,
+    )
+
+    orig_status = svc.session_status
+    orig_session_verified = rec.session_verified
+    orig_clear = guard.clear_session_evidence
+    armed = [False]
+    fired = [False]
+
+    def racing_status(provider: str) -> SessionHealth:
+        if armed[0] and not fired[0]:
+            fired[0] = True
+            rev = controls.begin(provider)
+            health = orig_status(provider)
+            assert health.status is SessionStatus.OPERATOR_ACTION
+            assert health.failure_reason_code == "connection_interactive"
+            controls.cancel(provider, "default", rev)
+            assert controls.maintenance_blocker(provider) is None
+            return health
+        return orig_status(provider)
+
+    svc.session_status = racing_status  # type: ignore[method-assign]
+
+    if timing == "precheck":
+
+        def arm_after_persist(*args, **kwargs):
+            res = orig_session_verified(*args, **kwargs)
+            armed[0] = True
+            return res
+
+        rec.session_verified = arm_after_persist  # type: ignore[method-assign]
+    else:
+
+        def arm_inside_clear(provider, *, hold_id, should_clear=None):
+            if should_clear is not None and not fired[0]:
+
+                def wrapped_should_clear(current_hold):
+                    armed[0] = True
+                    return should_clear(current_hold)
+
+                return orig_clear(
+                    provider, hold_id=hold_id, should_clear=wrapped_should_clear
+                )
+            return orig_clear(provider, hold_id=hold_id, should_clear=should_clear)
+
+        guard.clear_session_evidence = arm_inside_clear  # type: ignore[method-assign]
+
+    deferred = keeper.keep("ft", allow_credential_mint=True, recovery_only=True)
+    assert fired[0] is True
+    assert deferred.action is KeeperAction.COOLDOWN
+    assert deferred.reason_code == "connection_interactive"
+    assert guard.peek("ft") is not None
+    assert http.calls == []
+    saved = rec.load("ft")
+    assert saved is not None
+    assert saved.health.status is RecoveryStatus.PENDING
+    assert saved.health.session_verified is True
+    assert saved.verified_renewal_revision == 1
+    assert saved.verified_hold_id is not None
+
+    t[0] += timedelta(minutes=21)
+    done = keeper.keep("ft", allow_credential_mint=True, recovery_only=True)
+    assert done.action is KeeperAction.CHECKED
+    assert done.recovery is not None
+    assert done.recovery.status is RecoveryStatus.SUCCEEDED
+    assert guard.peek("ft") is None
+    assert len(http.calls) == 1
+
+
+@pytest.mark.parametrize(
+    ("case", "expected_reads"),
+    [
+        ("before_claim", 2),
+        ("new_gen_after_dispatch", 2),
+        ("verified_after_dispatch", 3),
+        ("read_crash_replaced_gen", 1),
+    ],
+)
+def test_reconciliation_dispatch_tracks_generation_and_pre_claim_deferral(
+    tmp_path, case, expected_reads
+):
+    from uuid import uuid4
+
+    from newsclip.connection_controls import ConnectionControls
+
+    class _Crash(BaseException):
+        pass
+
+    current_time = [NOW]
+    controls = ConnectionControls(
+        tmp_path / "ctrl", clock=lambda: current_time[0].timestamp()
+    )
+    controls.initialize("ft", "default")
+    sessions = RecoverySessions(
+        needs_credentials=True,
+        article_failure=SessionRequiredError("session_missing"),
+    )
+    sessions.connection_controls = controls
+    sessions.maintenance_blocker = controls.maintenance_blocker  # type: ignore[attr-defined]
+
+    keeper, _, store, _, _ = _recovery_keeper(
+        tmp_path / "state", sessions=sessions, session_required=False
+    )
+    store._now = lambda: current_time[0]
+    keeper._utc_now = lambda: current_time[0]
+
+    orig_login = sessions.login
+    orig_verify = sessions.verify_recovery_article
+
+    if case == "read_crash_replaced_gen":
+        sessions.generation = uuid4()
+        sessions.article_failure = _Crash()
+        with pytest.raises(_Crash):
+            keeper.keep("ft", allow_credential_mint=True, recovery_only=True)
+        sessions.article_failure = None
+        keeper.keep("ft", allow_credential_mint=True, recovery_only=True)
+        assert sessions.logins == []
+        assert len(sessions.article_checks) == expected_reads
+        return
+
+    def crashing_login(*args, **kwargs):
+        if case == "verified_after_dispatch":
+            result = orig_login(*args, **kwargs)
+            sessions.article_failure = _Crash()
+            return result
+        if case == "new_gen_after_dispatch":
+            sessions.generation = uuid4()
+        raise _Crash()
+
+    sessions.login = crashing_login  # type: ignore[method-assign]
+    with pytest.raises(_Crash):
+        keeper.keep("ft", allow_credential_mint=True, recovery_only=True)
+
+    sessions.login = orig_login  # type: ignore[method-assign]
+    sessions.article_failure = None
+    prior_logins = len(sessions.logins)
+
+    if case == "before_claim":
+        controls.begin("ft", "default")
+    else:
+
+        def defer_after_dispatch(provider: str, url: str) -> None:
+            sessions.article_checks.append(url)
+            controls.begin(provider, "default")
+            raise SessionRequiredError("connection_interactive")
+
+        sessions.verify_recovery_article = defer_after_dispatch  # type: ignore[method-assign]
+
+    deferred = keeper.keep("ft", allow_credential_mint=True, recovery_only=True)
+    assert deferred.action is KeeperAction.COOLDOWN
+    assert deferred.reason_code == "connection_interactive"
+
+    sessions.verify_recovery_article = orig_verify  # type: ignore[method-assign]
+    current_time[0] += timedelta(minutes=21)
+    keeper.keep("ft", allow_credential_mint=True, recovery_only=True)
+
+    assert len(sessions.logins) == prior_logins
+    assert len(sessions.article_checks) == expected_reads
+
+
+@pytest.mark.parametrize(
+    "path", ["direct", "preclaim", "during_claim", "changed_again"]
+)
+def test_replaced_generation_read_crash_never_replays_when_session_required(
+    tmp_path, path
+):
+    from uuid import uuid4
+
+    from newsclip.connection_controls import ConnectionControls
+
+    class _Crash(BaseException):
+        pass
+
+    current_time = [NOW]
+    controls = ConnectionControls(
+        tmp_path / "ctrl", clock=lambda: current_time[0].timestamp()
+    )
+    controls.initialize("ft", "default")
+    sessions = RecoverySessions()
+    sessions.connection_controls = controls
+    sessions.maintenance_blocker = controls.maintenance_blocker  # type: ignore[attr-defined]
+    keeper, _, store, original, budget = _recovery_keeper(
+        tmp_path / "state", sessions=sessions, session_required=True
+    )
+    store._now = lambda: current_time[0]
+    keeper._utc_now = lambda: current_time[0]
+
+    replacement = uuid4()
+    assert replacement != original.generation_id
+    sessions.generation = replacement
+    sessions.article_failure = _Crash()
+    with pytest.raises(_Crash):
+        keeper.keep("ft", allow_credential_mint=True, recovery_only=True)
+
+    sessions.article_failure = None
+    if path == "preclaim":
+        controls.begin("ft", "default")
+    elif path == "during_claim":
+        orig_claim = store.claim
+
+        def racing_claim(*args):
+            controls.begin("ft", "default")
+            return orig_claim(*args)
+
+        store.claim = racing_claim  # type: ignore[method-assign]
+
+    if path in {"preclaim", "during_claim"}:
+        deferred = keeper.keep("ft", allow_credential_mint=True, recovery_only=True)
+        assert deferred.action is KeeperAction.COOLDOWN
+        assert deferred.reason_code == "connection_interactive"
+        if path == "during_claim":
+            store.claim = orig_claim  # type: ignore[method-assign]
+        current_time[0] += timedelta(minutes=21)
+
+    if path == "changed_again":
+        sessions.generation = uuid4()
+
+    keeper.keep("ft", allow_credential_mint=True, recovery_only=True)
+    assert sessions.logins == []
+    assert budget.attempts_today("ft") == 0
+    assert len(sessions.article_checks) == (2 if path == "changed_again" else 1)
+
+
+@pytest.mark.parametrize("terminal", ["worker_failed", "interrupted_reconciliation"])
+def test_fresh_guarded_proof_reconciles_after_crash_settlement(tmp_path, terminal):
+    from test_recovery_workflow import _workflow
+
+    from newsclip.provider_check import ProviderCheckObservation
+
+    class _Crash(BaseException):
+        pass
+
+    keeper, sessions, store, original, _, clock = _workflow(tmp_path)
+    if terminal == "interrupted_reconciliation":
+        store.claim("ft", "initial")
+    sessions.article_failure = _Crash()
+    with pytest.raises(_Crash):
+        keeper.keep("ft", allow_credential_mint=True, recovery_only=True)
+    assert len(sessions.article_checks) == 1
+
+    if terminal == "worker_failed":
+        store.worker_failed("ft", original.health.request_id)
+    else:
+        keeper.keep("ft", allow_credential_mint=True, recovery_only=True)
+
+    failed = store.load("ft")
+    assert failed is not None
+    assert failed.health.status.value == "failed"
+
+    clock.now += timedelta(minutes=21)
+    keeper._guard = FakeGuard(
+        observation=ProviderCheckObservation(
+            provider="ft",
+            checked_at=clock.now,
+            check=_check(ok=True, provider="ft"),
+        )
+    )
+    sessions.article_failure = None
+    keeper.keep("ft", allow_credential_mint=True, reconcile_failed_recovery=True)
+    healed = store.load("ft")
+    assert healed is not None
+    assert healed.last_reconciliation_check_at == clock.now
+    assert healed.health.article_verified is True
+    assert sessions.logins == []
+    assert len(sessions.article_checks) == 2

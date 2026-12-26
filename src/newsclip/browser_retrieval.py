@@ -62,6 +62,7 @@ from .browser_verification import MainDocumentResponse
 from .challenge_resolver import (
     ChallengeResolutionStatus,
     ChallengeResolver,
+    challenge_deadline,
 )
 from .challenges import ChallengeInfrastructureError, ChallengeMode
 from .errors import (
@@ -130,9 +131,13 @@ class _DirectChallengeBrowser:
     """Minimal challenge surface for injected non-runtime browser factories."""
 
     page: Any
+    _remaining_budget: Callable[[], float] | None = None
 
     def dispatch_challenge_action(self, dispatch: Callable[[], Any]) -> Any:
         return dispatch()
+
+    def remaining_budget_seconds(self) -> float | None:
+        return self._remaining_budget() if self._remaining_budget is not None else None
 
 
 class _OperationBudget:
@@ -147,6 +152,14 @@ class _OperationBudget:
         self._clock = clock
         self._deadline = clock() + ceiling_seconds
         self.navigation_started = False
+
+    @property
+    def deadline(self) -> float:
+        return self._deadline
+
+    @property
+    def clock(self) -> Callable[[], float]:
+        return self._clock
 
     def remaining(self) -> float:
         return self._deadline - self._clock()
@@ -348,11 +361,13 @@ class PatchrightBrowserRetriever:
     def close(self) -> None:
         """Release any kept-alive browser and its profile lease."""
 
-        with self._lock:
-            self._closed = True
-            self._release_held()
-        with suppress(Exception):
-            atexit.unregister(self.close)
+        try:
+            with self._lock:
+                self._closed = True
+                self._release_held()
+        finally:
+            with suppress(Exception):
+                atexit.unregister(self.close)
 
     def warm(
         self,
@@ -537,11 +552,17 @@ class PatchrightBrowserRetriever:
                             profile_scope="account"
                             if session is not None
                             else "public",
+                            deadline=budget.deadline,
+                            clock=budget.clock,
                         )
                         if held_browser is not None and provider
                         else nullcontext()
                     )
-                    with attempt, MainDocumentResponse(page) as document:
+                    with (
+                        attempt,
+                        challenge_deadline(budget.deadline, clock=budget.clock),
+                        MainDocumentResponse(page) as document,
+                    ):
                         response = None
                         try:
                             response = self._navigate_with_policy(
@@ -567,11 +588,15 @@ class PatchrightBrowserRetriever:
                             (
                                 self._resolve_challenge(
                                     provider,
-                                    held_browser or _DirectChallengeBrowser(page),
+                                    held_browser
+                                    or _DirectChallengeBrowser(
+                                        page, _remaining_budget=budget.remaining
+                                    ),
                                 )
                                 if _is_html(response_content_type)
                                 else ChallengeResolutionStatus.NOT_PRESENT
                             )
+                            budget.require(0)
                             response = document.select(response)
                             status = response.status
                             with timing_step(TimingStep.CONTENT_READ):

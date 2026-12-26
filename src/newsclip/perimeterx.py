@@ -11,6 +11,10 @@ from dataclasses import dataclass
 from enum import StrEnum
 from random import SystemRandom
 
+from .challenge_resolver import (
+    effective_challenge_wall_budget,
+    remaining_challenge_budget,
+)
 from .challenges import (
     ChallengeAcceptance,
     ChallengeAcceptanceProbe,
@@ -85,7 +89,18 @@ class PerimeterXHoldMechanic:
     def has_actionable_surface(self, browser: ChallengeBrowser) -> bool:
         """A press-and-hold control this mechanic could press, without pressing."""
 
-        _frame, control = _hold_control(browser.page)
+        remaining_ms: Callable[[], float | None] | None = (
+            (
+                lambda: (
+                    None
+                    if (rem := remaining_challenge_budget(browser)) is None
+                    else rem * 1000.0
+                )
+            )
+            if remaining_challenge_budget(browser) is not None
+            else None
+        )
+        _frame, control = _hold_control(browser.page, remaining_ms=remaining_ms)
         return control is not None
 
     def solve(
@@ -94,19 +109,37 @@ class PerimeterXHoldMechanic:
         acceptance: ChallengeAcceptanceProbe,
     ) -> ChallengeAcceptance:
         page = browser.page
+        wall_budget = effective_challenge_wall_budget(self._wall_budget, browser)
+        if wall_budget <= 0:
+            return acceptance.observe()
+        clamp_waits = (
+            wall_budget < self._wall_budget
+            or remaining_challenge_budget(browser) is not None
+        )
         started = self._clock()
+        overall_deadline = started + wall_budget
+        overall_remaining_ms: Callable[[], float | None] | None = (
+            (lambda: self._remaining_seconds(overall_deadline, browser) * 1000.0)
+            if clamp_waits
+            else None
+        )
         holds_used = 0
         # Generations that already received a settled non-retry hold. A surface
         # that explicitly rejects ("please try again") stays open for another
         # press until the hold budget is exhausted.
         closed_generations: set[str] = set()
-        while self._clock() - started < self._wall_budget:
+        while self._remaining_seconds(overall_deadline, browser) > 0:
             observed = acceptance.observe()
             if observed.accepted:
                 return observed
-            frame, control = _hold_control(page)
+            if clamp_waits and self._remaining_seconds(overall_deadline, browser) <= 0:
+                break
+            frame, control = _hold_control(page, remaining_ms=overall_remaining_ms)
             if control is None:
-                page.wait_for_timeout(250)
+                if not self._wait_bounded(
+                    page, 250.0, overall_deadline, browser=browser, clamp=clamp_waits
+                ):
+                    break
                 continue
             generation = _generation(frame)
             if generation in closed_generations:
@@ -114,14 +147,21 @@ class PerimeterXHoldMechanic:
                 # retry. Give the acceptance probe one final stability window,
                 # then return control so the provider can cross the required
                 # navigation boundary.
-                page.wait_for_timeout(500)
+                self._wait_bounded(
+                    page, 500.0, overall_deadline, browser=browser, clamp=clamp_waits
+                )
                 break
             if holds_used >= self._max_holds:
                 break
-            box = _control_bounding_box(control)
+            box = _control_bounding_box(control, remaining_ms=overall_remaining_ms)
             if not box or box["width"] <= 0 or box["height"] <= 0:
-                page.wait_for_timeout(250)
+                if not self._wait_bounded(
+                    page, 250.0, overall_deadline, browser=browser, clamp=clamp_waits
+                ):
+                    break
                 continue
+            if self._remaining_seconds(overall_deadline, browser) <= 0:
+                break
             holds_used += 1
             attempt = holds_used
             x = float(box["x"] + box["width"] / 2)
@@ -131,7 +171,14 @@ class PerimeterXHoldMechanic:
                 f"w{int(round(float(box['width'])))}"
                 f"h{int(round(float(box['height'])))}"
             )
-            _capture(browser, f"px-{attempt}-before-{geometry}")
+            self._capture_bounded(
+                browser,
+                f"px-{attempt}-before-{geometry}",
+                deadline=overall_deadline,
+                clamp=clamp_waits,
+            )
+            if clamp_waits and self._remaining_seconds(overall_deadline, browser) <= 0:
+                break
             evidence = _HoldEvidence(index=attempt, generation=generation)
             try:
                 with _challenge_pointer(browser, page) as pointer:
@@ -148,18 +195,39 @@ class PerimeterXHoldMechanic:
                         label: str = capture_label,
                         hold_evidence: _HoldEvidence = evidence,
                     ) -> None:
-                        self._approach_control(
+                        if not self._approach_control(
                             pointer,
                             box=target_box,
                             x=target_x,
                             y=target_y,
+                            deadline=overall_deadline if clamp_waits else None,
+                            browser=browser,
+                        ):
+                            return
+                        if (
+                            clamp_waits
+                            and self._remaining_seconds(overall_deadline, browser) <= 0
+                        ):
+                            return
+                        self._capture_bounded(
+                            browser,
+                            label,
+                            deadline=overall_deadline,
+                            clamp=clamp_waits,
                         )
-                        _capture(browser, label)
+                        if (
+                            clamp_waits
+                            and self._remaining_seconds(overall_deadline, browser) <= 0
+                        ):
+                            return
                         pointer.down()
                         hold_evidence.started = True
 
                     run_challenge_action(browser, arm_and_press)
+                    if not evidence.started:
+                        break
                     release_reason = _HoldReleaseReason.TIMEOUT
+                    deadline = overall_deadline
                     try:
                         hold_started = self._clock()
                         evidence.started_at = time.monotonic()
@@ -167,18 +235,29 @@ class PerimeterXHoldMechanic:
                         next_mid_capture = hold_started + _MID_HOLD_CAPTURE_SECONDS
                         deadline = min(
                             hold_started + self._hold_seconds,
-                            started + self._wall_budget,
+                            overall_deadline,
                         )
-                        _capture(
+
+                        def _hold_remaining_ms(hold_end: float = deadline) -> float:
+                            return self._remaining_seconds(hold_end, browser) * 1000.0
+
+                        hold_remaining_ms: Callable[[], float | None] | None = (
+                            _hold_remaining_ms if clamp_waits else None
+                        )
+                        self._capture_bounded(
                             browser,
                             f"px-{attempt}-down-{pointer_kind}-{geometry}",
+                            deadline=deadline,
+                            clamp=clamp_waits,
                         )
-                        while self._clock() < deadline:
+                        while self._remaining_seconds(deadline, browser) > 0:
                             observed = acceptance.observe()
                             if observed.accepted:
                                 release_reason = _HoldReleaseReason.ACCEPTED
                                 break
-                            signal = _hold_release_signal(frame, control)
+                            signal = _hold_release_signal(
+                                frame, control, remaining_ms=hold_remaining_ms
+                            )
                             # A retry surface still shows "Please try again" from
                             # the previous attempt; only honor rejection after the
                             # new hold has been under evaluation. The same grace
@@ -199,14 +278,26 @@ class PerimeterXHoldMechanic:
                             if signal is not None:
                                 release_reason = signal
                                 break
+                            if (
+                                clamp_waits
+                                and self._remaining_seconds(deadline, browser) <= 0
+                            ):
+                                break
                             now = self._clock()
                             if now >= next_mid_capture:
                                 elapsed = int(max(0.0, now - hold_started))
-                                _capture(
+                                self._capture_bounded(
                                     browser,
                                     f"px-{attempt}-holding-{elapsed}s-{pointer_kind}",
+                                    deadline=deadline,
+                                    clamp=clamp_waits,
                                 )
                                 next_mid_capture = now + _MID_HOLD_CAPTURE_SECONDS
+                                if (
+                                    clamp_waits
+                                    and self._remaining_seconds(deadline, browser) <= 0
+                                ):
+                                    break
                             if now >= next_drift:
                                 drift_x = (self._unit_random() - 0.5) * min(
                                     2.4, float(box["width"]) * 0.02
@@ -216,29 +307,39 @@ class PerimeterXHoldMechanic:
                                 )
                                 pointer.move(x + drift_x, y + drift_y, steps=1)
                                 next_drift = now + 0.18 + self._unit_random() * 0.32
-                            self._sleep(min(0.1, max(0.0, deadline - self._clock())))
+                            sleep_seconds = min(
+                                0.1,
+                                self._remaining_seconds(deadline, browser),
+                            )
+                            if sleep_seconds <= 0:
+                                break
+                            self._sleep(sleep_seconds)
                     finally:
-                        _capture(
+                        self._capture_bounded(
                             browser,
                             (
                                 f"px-{attempt}-pre-up-"
                                 f"{release_reason.value}-{pointer_kind}"
                             ),
+                            deadline=deadline,
+                            clamp=clamp_waits,
                         )
                         pointer.up()
-                _capture(
+                self._capture_bounded(
                     browser,
                     f"px-{attempt}-released-{release_reason.value}-{pointer_kind}",
+                    deadline=overall_deadline,
+                    clamp=clamp_waits,
                 )
                 settle_deadline = min(
                     self._clock() + _POST_HOLD_SETTLE_SECONDS,
-                    started + self._wall_budget,
+                    overall_deadline,
                 )
                 post_settle_acceptance = ChallengeAcceptance(
                     accepted=False,
                     source=ChallengeAcceptanceSource.NONE,
                 )
-                while self._clock() < settle_deadline:
+                while self._remaining_seconds(settle_deadline, browser) > 0:
                     observed = acceptance.observe()
                     post_settle_acceptance = observed
                     if observed.accepted:
@@ -249,12 +350,32 @@ class PerimeterXHoldMechanic:
                             frame=frame,
                             acceptance=observed,
                             cleared=True,
+                            remaining_ms=overall_remaining_ms,
                         )
-                        _capture(browser, f"px-{attempt}-after-accepted")
+                        self._capture_bounded(
+                            browser,
+                            f"px-{attempt}-after-accepted",
+                            deadline=overall_deadline,
+                            clamp=clamp_waits,
+                        )
                         return observed
-                    page.wait_for_timeout(250)
-                _capture(browser, f"px-{attempt}-after")
-                retry_invited = _page_invites_retry(frame)
+                    if not self._wait_bounded(
+                        page,
+                        250.0,
+                        settle_deadline,
+                        browser=browser,
+                        clamp=clamp_waits,
+                    ):
+                        break
+                self._capture_bounded(
+                    browser,
+                    f"px-{attempt}-after",
+                    deadline=overall_deadline,
+                    clamp=clamp_waits,
+                )
+                retry_invited = _page_invites_retry(
+                    frame, remaining_ms=overall_remaining_ms
+                )
                 if release_reason is _HoldReleaseReason.REJECTED or retry_invited:
                     evidence.release_reason = release_reason
                     _complete_hold_evidence(
@@ -263,6 +384,7 @@ class PerimeterXHoldMechanic:
                         frame=frame,
                         acceptance=post_settle_acceptance,
                         retry_invited=retry_invited,
+                        remaining_ms=overall_remaining_ms,
                     )
                     # Keep the generation open so a budgeted re-press can honor
                     # the provider's explicit "try again" invitation.
@@ -272,7 +394,10 @@ class PerimeterXHoldMechanic:
                 # so a remaining hold budget can re-press instead of giving up.
                 control_still_present: bool | None = None
                 if release_reason is _HoldReleaseReason.COMPLETED:
-                    control_still_present = _hold_control(page)[1] is not None
+                    control_still_present = (
+                        _hold_control(page, remaining_ms=overall_remaining_ms)[1]
+                        is not None
+                    )
                 evidence.release_reason = release_reason
                 _complete_hold_evidence(
                     evidence,
@@ -281,6 +406,7 @@ class PerimeterXHoldMechanic:
                     acceptance=post_settle_acceptance,
                     retry_invited=False,
                     control_still_present=control_still_present,
+                    remaining_ms=overall_remaining_ms,
                 )
                 if control_still_present is True:
                     continue
@@ -289,9 +415,77 @@ class PerimeterXHoldMechanic:
                 _record_hold_evidence(browser, evidence)
         return acceptance.observe()
 
-    def _approach_control(self, pointer, *, box, x: float, y: float) -> None:
+    def _remaining_seconds(
+        self, deadline: float, browser: ChallengeBrowser | None
+    ) -> float:
+        remaining = deadline - self._clock()
+        if browser is not None:
+            op_remaining = remaining_challenge_budget(browser)
+            if op_remaining is not None:
+                remaining = min(remaining, op_remaining)
+        return remaining
+
+    def _capture_bounded(
+        self,
+        browser: ChallengeBrowser,
+        label: str,
+        *,
+        deadline: float,
+        clamp: bool,
+    ) -> None:
+        if not clamp:
+            _capture(browser, label)
+            return
+        remaining_ms = int(self._remaining_seconds(deadline, browser) * 1000)
+        if remaining_ms <= 0:
+            return
+        _capture(browser, label, timeout_ms=min(750, remaining_ms))
+
+    def _wait_bounded(
+        self,
+        page,
+        milliseconds: float,
+        deadline: float,
+        *,
+        browser: ChallengeBrowser | None = None,
+        clamp: bool,
+    ) -> bool:
+        if not clamp:
+            page.wait_for_timeout(milliseconds)
+            return True
+        wait_ms = min(
+            milliseconds,
+            max(0.0, self._remaining_seconds(deadline, browser) * 1000),
+        )
+        if wait_ms <= 0:
+            return False
+        page.wait_for_timeout(wait_ms)
+        return True
+
+    def _approach_control(
+        self,
+        pointer,
+        *,
+        box,
+        x: float,
+        y: float,
+        deadline: float | None = None,
+        browser: ChallengeBrowser | None = None,
+    ) -> bool:
         """Move along a short curved path with observable pointer cadence."""
 
+        def sleep_step(duration: float) -> bool:
+            if deadline is None:
+                self._sleep(duration)
+                return True
+            remaining = self._remaining_seconds(deadline, browser)
+            if remaining <= 0:
+                return False
+            self._sleep(min(duration, remaining))
+            return self._remaining_seconds(deadline, browser) > 0
+
+        if deadline is not None and self._remaining_seconds(deadline, browser) <= 0:
+            return False
         direction = -1 if self._unit_random() < 0.5 else 1
         distance = min(90.0, max(30.0, float(box["width"]) * 0.6))
         start_x = x + direction * distance
@@ -300,8 +494,11 @@ class PerimeterXHoldMechanic:
         )
         curve = (self._unit_random() - 0.5) * min(24.0, float(box["height"]) * 0.6)
         pointer.move(start_x, start_y, steps=3)
-        self._sleep(0.03 + self._unit_random() * 0.04)
+        if not sleep_step(0.03 + self._unit_random() * 0.04):
+            return False
         for index in range(1, 19):
+            if deadline is not None and self._remaining_seconds(deadline, browser) <= 0:
+                return False
             progress = index / 18
             eased = progress * progress * (3 - 2 * progress)
             next_x = start_x + (x - start_x) * eased
@@ -309,13 +506,28 @@ class PerimeterXHoldMechanic:
                 start_y + (y - start_y) * eased + math.sin(math.pi * progress) * curve
             )
             pointer.move(next_x, next_y, steps=1)
-            self._sleep(0.008 + self._unit_random() * 0.014)
+            if not sleep_step(0.008 + self._unit_random() * 0.014):
+                return False
+        return True
 
     def _unit_random(self) -> float:
         value = float(self._random())
         if not math.isfinite(value) or value < 0 or value > 1:
             raise ValueError("PerimeterX random source must return values in [0, 1]")
         return value
+
+
+def _bounded_timeout_ms(
+    default_ms: int,
+    remaining_ms: Callable[[], float | None] | None,
+) -> int | None:
+    if remaining_ms is None:
+        return default_ms
+    rem = remaining_ms()
+    if rem is None:
+        return default_ms
+    cap = int(min(default_ms, rem))
+    return cap if cap > 0 else None
 
 
 def _complete_hold_evidence(
@@ -327,20 +539,21 @@ def _complete_hold_evidence(
     cleared: bool = False,
     retry_invited: bool | None = None,
     control_still_present: bool | None = None,
+    remaining_ms: Callable[[], float | None] | None = None,
 ) -> None:
     """Fill terminal facts without allowing observation to affect the mechanic."""
 
     evidence.post_settle_acceptance_source = acceptance.source.value
     if retry_invited is None:
         try:
-            retry_invited = _page_invites_retry(frame)
+            retry_invited = _page_invites_retry(frame, remaining_ms=remaining_ms)
         except Exception:
             retry_invited = False
     evidence.retry_invited = retry_invited
 
     current_root = None
     try:
-        current_root, current_control = _hold_control(page)
+        current_root, current_control = _hold_control(page, remaining_ms=remaining_ms)
         if control_still_present is None:
             control_still_present = current_control is not None
     except Exception:
@@ -426,23 +639,47 @@ def _is_detached_frame(root: object) -> bool:
         return True
 
 
-def _control_bounding_box(control) -> Mapping[str, float] | None:
+def _budget_exhausted(
+    remaining_ms: Callable[[], float | None] | None,
+) -> bool:
+    if remaining_ms is None:
+        return False
+    rem = remaining_ms()
+    return rem is not None and rem <= 0
+
+
+def _control_bounding_box(
+    control,
+    *,
+    remaining_ms: Callable[[], float | None] | None = None,
+) -> Mapping[str, float] | None:
+    timeout_ms = _bounded_timeout_ms(_BOUNDING_BOX_TIMEOUT_MS, remaining_ms)
+    if timeout_ms is None:
+        return None
     try:
         try:
-            return control.bounding_box(timeout=_BOUNDING_BOX_TIMEOUT_MS)
+            return control.bounding_box(timeout=timeout_ms)
         except TypeError:
             return control.bounding_box()
     except Exception:
         return None
 
 
-def _hold_control(page):
+def _hold_control(
+    page,
+    *,
+    remaining_ms: Callable[[], float | None] | None = None,
+):
+    if _budget_exhausted(remaining_ms):
+        return None, None
     try:
         frames = tuple(getattr(page, "frames", ()))
     except Exception:
         frames = ()
     roots = [page, *frames]
     for root in roots:
+        if _budget_exhausted(remaining_ms):
+            return None, None
         if _is_detached_frame(root):
             continue
         for selector in (
@@ -451,12 +688,16 @@ def _hold_control(page):
             "[role='button']:has-text('Press & Hold')",
             "[role='button']:has-text('Press and Hold')",
         ):
+            if _budget_exhausted(remaining_ms):
+                return None, None
             try:
                 locator = root.locator(selector)
                 count = locator.count()
             except Exception:
                 continue
             for index in range(count):
+                if _budget_exhausted(remaining_ms):
+                    return None, None
                 try:
                     candidate = locator.nth(index)
                     if candidate.is_visible():
@@ -467,15 +708,21 @@ def _hold_control(page):
             "[data-px-captcha]",
             "#px-captcha",
         ):
+            if _budget_exhausted(remaining_ms):
+                return None, None
             try:
                 locator = root.locator(selector)
                 count = locator.count()
             except Exception:
                 continue
             for index in range(count):
+                if _budget_exhausted(remaining_ms):
+                    return None, None
                 try:
                     candidate = locator.nth(index)
-                    if candidate.is_visible() and _control_requires_hold(candidate):
+                    if candidate.is_visible() and _control_requires_hold(
+                        candidate, remaining_ms=remaining_ms
+                    ):
                         return root, candidate
                 except Exception:
                     continue
@@ -507,15 +754,27 @@ def _pointer_backend(pointer_kind: str) -> str:
     return pointer_kind if pointer_kind in {"x11", "cdp"} else "other"
 
 
-def _control_requires_hold(control) -> bool:
+def _control_requires_hold(
+    control,
+    *,
+    remaining_ms: Callable[[], float | None] | None = None,
+) -> bool:
+    timeout_ms = _bounded_timeout_ms(1_000, remaining_ms)
+    if timeout_ms is None:
+        return False
     try:
-        text = str(control.inner_text(timeout=1_000)).casefold()
+        text = str(control.inner_text(timeout=timeout_ms)).casefold()
         return "press and hold" in text or "press & hold" in text
     except Exception:
         return False
 
 
-def _hold_release_signal(root, control) -> _HoldReleaseReason | None:
+def _hold_release_signal(
+    root,
+    control,
+    *,
+    remaining_ms: Callable[[], float | None] | None = None,
+) -> _HoldReleaseReason | None:
     """Recognize only explicit challenge completion or rejection states.
 
     PerimeterX blanks the "Press & Hold" label while the hold is still being
@@ -527,8 +786,8 @@ def _hold_release_signal(root, control) -> _HoldReleaseReason | None:
     ends the press.
     """
 
-    page_text = _combined_page_text(root)
-    control_text = _visible_text(control)
+    page_text = _combined_page_text(root, remaining_ms=remaining_ms)
+    control_text = _visible_text(control, remaining_ms=remaining_ms)
     combined = f"{control_text}\n{page_text}".casefold()
     if _is_rejection_text(combined):
         return _HoldReleaseReason.REJECTED
@@ -543,8 +802,14 @@ def _hold_release_signal(root, control) -> _HoldReleaseReason | None:
     return None
 
 
-def _page_invites_retry(root) -> bool:
-    return _is_rejection_text(_combined_page_text(root).casefold())
+def _page_invites_retry(
+    root,
+    *,
+    remaining_ms: Callable[[], float | None] | None = None,
+) -> bool:
+    return _is_rejection_text(
+        _combined_page_text(root, remaining_ms=remaining_ms).casefold()
+    )
 
 
 def _is_rejection_text(combined: str) -> bool:
@@ -565,44 +830,63 @@ def _is_completion_text(combined: str) -> bool:
     )
 
 
-def _combined_page_text(root) -> str:
+def _combined_page_text(
+    root,
+    *,
+    remaining_ms: Callable[[], float | None] | None = None,
+) -> str:
     """Collect body text from the challenge root and its owning page if any."""
 
     chunks: list[str] = []
     seen: set[int] = set()
     for candidate in (root, getattr(root, "page", None)):
+        if _budget_exhausted(remaining_ms):
+            break
         if candidate is None or id(candidate) in seen:
             continue
         seen.add(id(candidate))
-        text = _page_text(candidate)
+        text = _page_text(candidate, remaining_ms=remaining_ms)
         if text:
             chunks.append(text)
     return "\n".join(chunks)
 
 
-def _page_text(root) -> str:
+def _page_text(
+    root,
+    *,
+    remaining_ms: Callable[[], float | None] | None = None,
+) -> str:
+    if _budget_exhausted(remaining_ms):
+        return ""
     try:
         body = root.locator("body")
         if body.count():
-            return _visible_text(body.nth(0))
+            return _visible_text(body.nth(0), remaining_ms=remaining_ms)
     except Exception:
         pass
     return ""
 
 
-def _visible_text(locator) -> str:
+def _visible_text(
+    locator,
+    *,
+    remaining_ms: Callable[[], float | None] | None = None,
+) -> str:
+    timeout_ms = _bounded_timeout_ms(250, remaining_ms)
+    if timeout_ms is None:
+        return ""
     try:
-        return str(locator.inner_text(timeout=250))
+        return str(locator.inner_text(timeout=timeout_ms))
     except Exception:
         return ""
 
 
-def _capture(browser: object, label: str) -> None:
+def _capture(browser: object, label: str, *, timeout_ms: int = 750) -> None:
     capture = getattr(browser, "capture_diagnostic_screenshot", None)
-    if not callable(capture):
+    if not callable(capture) or timeout_ms <= 0:
         return
     try:
-        capture(label, timeout_ms=750)
+        capture(label, timeout_ms=timeout_ms)
     except Exception:
         # Challenge evidence must never change challenge behavior.
         return

@@ -1751,3 +1751,26 @@ def test_provider_check_retrieval_arms_defense_on_http_401(tmp_path):
     assert result.http_status == 401
     assert service.defense_pending("ft") is True
     assert defense.gate("ft").allowed is False
+
+
+def test_provider_guard_propagates_callback_connection_error(tmp_path: Path) -> None:
+    class _ReutersProvider(_AnonymousProvider):
+        key = "reuters"
+
+    store = ProviderGuardStore(
+        tmp_path / "provider-guard",
+        build_identity=_identity(),
+        utc_now=lambda: NOW,
+    )
+    guard = ProviderGuard(
+        registry=ProviderRegistry((_ReutersProvider(),)),  # type: ignore[arg-type]
+        store=store,
+    )
+
+    def broken_check() -> ProviderCheckResult:
+        raise ConnectionError("synthetic network failure")
+
+    with pytest.raises(ConnectionError, match="synthetic network failure"):
+        guard.run("reuters", broken_check)
+
+    assert guard.peek("reuters") is None

@@ -2,9 +2,9 @@
 
 Served only when ``NEWSCLIP_MCP_OPS=1`` — by the credentialed maintenance
 container, never the public serving process (ARCHITECTURE, "MCP boundary").
-Startup fails closed: the flag without a *dedicated* ops bearer and an op
-service-account token refuses to serve, so a compose copy-paste cannot expose
-repair tools behind the public bearer.
+Startup fails closed: the flag without a *dedicated* ops bearer refuses to
+serve, so a compose copy-paste cannot expose repair tools behind the public
+bearer.
 
 Every mutating verb shells out to the operator CLI rather than re-driving the
 library in-process: ``auth keep`` (heal), ``auth login --import-stdin``
@@ -38,7 +38,7 @@ from collections.abc import Callable
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass
 from functools import partial
-from typing import Annotated, Any
+from typing import TYPE_CHECKING, Annotated, Any, cast
 
 from pydantic import Field
 
@@ -47,9 +47,12 @@ from .process_signals import TIMED_OUT_EXIT_STATUSES, under_timeout
 from .provider_keys import PROVIDER_KEY_PATTERN
 from .results import PublicErrorEnvelope, public_error
 
+if TYPE_CHECKING:
+    from .mcp_server import WorkerDispatcher
+
 OPS_ENV = "NEWSCLIP_MCP_OPS"
 OPS_BEARER_TOKEN_ENV = "NEWSCLIP_OPS_BEARER_TOKEN"
-_OP_TOKEN_ENV = "OP_SERVICE_ACCOUNT_TOKEN"
+OPS_WORKER_CAPACITY = 4
 
 #: The complete ops surface. The public serving instance never registers
 #: these; the ops instance registers nothing else.
@@ -108,6 +111,8 @@ class CommandOutcome:
 
         parsed = _last_json_object(self.stdout)
         if parsed is None:
+            if self.exit_code == 0:
+                return _worker_failure(self.exit_code)
             stderr = _last_json_object(self.stderr)
             try:
                 envelope = PublicErrorEnvelope.model_validate(stderr)
@@ -141,19 +146,26 @@ def _usage_failure(detail: str) -> dict[str, Any]:
     }
 
 
+def _worker_failure(
+    exit_code: int,
+    detail: str = "operator CLI exited without a structured result",
+) -> dict[str, Any]:
+    return {
+        "ok": False,
+        "category": "transport",
+        "exit_code": exit_code,
+        "message": "operator command failed",
+        "detail": detail,
+    }
+
+
 def _command_response(payload: dict[str, Any]) -> dict[str, Any]:
     """Wrap a CLI payload; a closed error envelope is the tool's failure."""
 
     if payload.get("ok") is False:
         return payload
     if payload.get("exit_code", 0) != 0 and set(payload) <= {"exit_code"}:
-        return {
-            "ok": False,
-            "category": "transport",
-            "exit_code": int(payload["exit_code"]),
-            "message": "operator command failed",
-            "detail": "operator CLI exited without a structured result",
-        }
+        return _worker_failure(int(payload["exit_code"]))
     return {"ok": True, "result": payload}
 
 
@@ -204,8 +216,32 @@ class OpsAdapter:
         self._heals: dict[str, Future[CommandOutcome]] = {}
         self._last_heal: dict[str, tuple[Future[CommandOutcome], dict[str, Any]]] = {}
         self._lock = threading.RLock()
+        self._closed = False
+
+    def close(self) -> None:
+        """Shut down the heal executor cleanly; safe to call more than once."""
+
+        with self._lock:
+            if self._closed:
+                return
+            self._closed = True
+            self._executor.shutdown(wait=False, cancel_futures=True)
 
     # -- heal ------------------------------------------------------------
+
+    @staticmethod
+    def _is_configured_provider(provider: str) -> bool:
+        from .composition import build_registry
+        from .errors import UnknownProviderError
+        from .tenancy import user_scope
+
+        with user_scope(os.environ.get("NEWSCLIP_USER") or None):
+            registry = build_registry()
+        try:
+            registry.get(provider)
+        except UnknownProviderError:
+            return False
+        return True
 
     @staticmethod
     def _future_payload(done: Future[CommandOutcome]) -> dict[str, Any]:
@@ -221,6 +257,8 @@ class OpsAdapter:
         allow_credential_mint: bool,
         ignore_escalation: bool = False,
     ) -> dict[str, Any]:
+        if not self._is_configured_provider(provider):
+            return _usage_failure("unknown provider")
         with self._lock:
             running = self._heals.get(provider)
             if running is not None and not running.done():
@@ -381,16 +419,25 @@ def _error_result_middleware() -> Any:
     return ErrorResultMiddleware()
 
 
-def build_ops_server(adapter: OpsAdapter | None = None):
+def build_ops_server(
+    adapter: OpsAdapter | None = None,
+    *,
+    dispatcher: WorkerDispatcher | None = None,
+):
     """Register exactly the five ops tools on a FastMCP server."""
 
-    import anyio
     from mcp.types import ToolAnnotations
 
+    from .mcp_server import WorkerDispatcher as _WorkerDispatcher
     from .mcp_server import new_fastmcp
 
     ops = adapter or OpsAdapter()
-    server = new_fastmcp("newsclip-ops", instructions=OPS_SERVER_INSTRUCTIONS)
+    worker_dispatcher = dispatcher or _WorkerDispatcher(OPS_WORKER_CAPACITY)
+    server = new_fastmcp(
+        "newsclip-ops",
+        instructions=OPS_SERVER_INSTRUCTIONS,
+        on_close=ops.close,
+    )
     server.add_middleware(_error_result_middleware())
 
     @server.tool(
@@ -406,7 +453,7 @@ def build_ops_server(adapter: OpsAdapter | None = None):
 
         return {
             "ok": True,
-            "result": await anyio.to_thread.run_sync(ops.health),
+            "result": await worker_dispatcher.run(ops.health),
         }
 
     @server.tool(
@@ -432,14 +479,14 @@ def build_ops_server(adapter: OpsAdapter | None = None):
         the credential budget all still apply.
         """
 
-        return {
-            "ok": True,
-            "result": ops.start_heal(
-                provider,
-                allow_credential_mint=allow_credential_mint,
-                ignore_escalation=ignore_escalation,
-            ),
-        }
+        result = ops.start_heal(
+            provider,
+            allow_credential_mint=allow_credential_mint,
+            ignore_escalation=ignore_escalation,
+        )
+        if _is_failure(result):
+            return result
+        return {"ok": True, "result": result}
 
     @server.tool(
         title="Run one guarded canary",
@@ -448,9 +495,11 @@ def build_ops_server(adapter: OpsAdapter | None = None):
     async def provider_check(provider: ProviderKeyArg) -> dict[str, Any]:
         """One bounded guard check; never logs in, never retries into a hold."""
 
-        return _command_response(
-            await anyio.to_thread.run_sync(ops.provider_check, provider)
+        payload = cast(
+            dict[str, Any],
+            await worker_dispatcher.run(partial(ops.provider_check, provider)),
         )
+        return _command_response(payload)
 
     @server.tool(
         title="Promote a session from a cookie export",
@@ -491,8 +540,11 @@ def build_ops_server(adapter: OpsAdapter | None = None):
             from .secret_reference import OpSecretReader, SecretResolutionError
 
             try:
-                cookies_json = await anyio.to_thread.run_sync(
-                    OpSecretReader().read, op_reference
+                cookies_json = cast(
+                    str,
+                    await worker_dispatcher.run(
+                        partial(OpSecretReader().read, op_reference)
+                    ),
                 )
             except SecretResolutionError:
                 return {
@@ -511,9 +563,11 @@ def build_ops_server(adapter: OpsAdapter | None = None):
         payload = cookies_json.encode("utf-8")
         if len(payload) > _MAX_COOKIE_BYTES:
             return _usage_failure("cookie payload exceeds 1 MiB")
-        return _command_response(
-            await anyio.to_thread.run_sync(ops.promote, provider, payload)
+        promote_payload = cast(
+            dict[str, Any],
+            await worker_dispatcher.run(partial(ops.promote, provider, payload)),
         )
+        return _command_response(promote_payload)
 
     @server.tool(
         title="Acknowledge one identified hold",
@@ -539,9 +593,11 @@ def build_ops_server(adapter: OpsAdapter | None = None):
         and never un-acknowledges it.
         """
 
-        return _command_response(
-            await anyio.to_thread.run_sync(ops.acknowledge, provider, hold_id)
+        ack_payload = cast(
+            dict[str, Any],
+            await worker_dispatcher.run(partial(ops.acknowledge, provider, hold_id)),
         )
+        return _command_response(ack_payload)
 
     return server
 
@@ -551,6 +607,7 @@ __all__ = [
     "OPS_ENV",
     "OPS_SERVER_INSTRUCTIONS",
     "OPS_TOOLS",
+    "OPS_WORKER_CAPACITY",
     "CommandOutcome",
     "CommandRunner",
     "OpsAdapter",

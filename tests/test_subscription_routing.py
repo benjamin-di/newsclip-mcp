@@ -208,3 +208,90 @@ def test_each_decline_control_names_its_offer(accounts, tmp_path):
         "Decline access from alice",
         "Decline access from carol",
     ]
+
+
+def test_close_clears_readers_under_lock_and_rejects_post_close_capture(
+    accounts, tmp_path
+):
+    access = SubscriptionAccess(tmp_path / "sharing", accounts[0])
+    access.bootstrap(("fixture",))
+    services = {name: _service(tmp_path / name, Paid()) for name in ("alice", "bob")}
+    close_calls: list[str] = []
+
+    def reader_factory(*, requester, owner, budget_owner):
+        reader = _service(tmp_path / "bob", Paid())
+        original_close = reader.close
+
+        def tracked_close():
+            close_calls.append(owner)
+            original_close()
+
+        reader.close = tracked_close  # type: ignore[method-assign]
+        return reader
+
+    routing = SubscriptionRouting(
+        "bob",
+        services["bob"],
+        access,
+        services.__getitem__,
+        reader_factory=reader_factory,
+    )
+    try:
+        access.share("alice", "fixture", "bob", None)
+        row, offers, _ = access.view("bob", "fixture")
+        access.choose("bob", "fixture", "alice", row["revision"], dict(offers)["alice"])
+
+        reader, admission = routing.capture("fixture")
+        assert admission is not None and admission.owner == "alice"
+        assert "alice" in routing._readers
+
+        routing.close()
+        assert routing._readers == {}
+        assert close_calls == ["alice"]
+
+        # Second close is idempotent and does not re-close cleared readers.
+        routing.close()
+        assert close_calls == ["alice"]
+
+        with pytest.raises(RuntimeError, match="closed"):
+            routing.capture("fixture")
+        with pytest.raises(RuntimeError, match="closed"):
+            routing.reader("fixture")
+    finally:
+        for service in services.values():
+            service.close()
+
+
+def test_close_continues_closing_remaining_readers_after_error(accounts, tmp_path):
+    access = SubscriptionAccess(tmp_path / "sharing", accounts[0])
+    access.bootstrap(("fixture",))
+    services = {name: _service(tmp_path / name, Paid()) for name in ("alice", "bob")}
+    closed: list[str] = []
+
+    class _FailingReader:
+        def close(self) -> None:
+            closed.append("first")
+            raise RuntimeError("boom")
+
+    class _HealthyReader:
+        def close(self) -> None:
+            closed.append("second")
+
+    routing = SubscriptionRouting(
+        "bob",
+        services["bob"],
+        access,
+        services.__getitem__,
+    )
+    try:
+        routing._readers["alice"] = _FailingReader()  # type: ignore[assignment]
+        routing._readers["carol"] = _HealthyReader()  # type: ignore[assignment]
+
+        with pytest.raises(RuntimeError, match="boom"):
+            routing.close()
+
+        assert closed == ["first", "second"]
+        assert routing._readers == {}
+    finally:
+        for service in services.values():
+            service.close()

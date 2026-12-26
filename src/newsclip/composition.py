@@ -107,6 +107,7 @@ from .timing import (
     TimingRecorder,
     TimingRunMode,
     current_timing_invocation_id,
+    live_invocation_mirror_enabled,
 )
 from .trace_retention import prune_runtime_traces
 from .transport_pins import TransportDrip, TransportPinResolver, TransportPinStore
@@ -155,7 +156,9 @@ def build_service() -> NewsclipService:
     )
 
 
-def build_mcp_service(*, user: str | None = None) -> NewsclipService:
+def build_mcp_service(
+    *, user: str | None = None, publish_readonly_on_init: bool = True
+) -> NewsclipService:
     """Construct the long-lived MCP service with request-scoped browser leases."""
 
     with user_scope(user) if user is not None else nullcontext():
@@ -163,6 +166,7 @@ def build_mcp_service(*, user: str | None = None) -> NewsclipService:
             include_archive=True,
             retain_browser_profile=False,
             include_acquisition=False,
+            publish_readonly_on_init=publish_readonly_on_init,
         )
 
 
@@ -307,11 +311,26 @@ def _session_evidence_target(provider: str) -> str | None:
         return None
 
 
-def _clear_session_evidence_hold(provider: str, hold_id: str) -> None:
+def _clear_session_evidence_hold(
+    provider: str,
+    hold_id: str,
+    should_clear: Callable[[object], bool] | None = None,
+) -> None:
     """Clear a session-evidence hold after a positive live verification."""
 
     try:
-        build_provider_guard().clear_session_evidence(provider, hold_id=hold_id)
+        guard = build_provider_guard()
+        if should_clear is None:
+            guard.clear_session_evidence(provider, hold_id=hold_id)
+        else:
+            try:
+                guard.clear_session_evidence(
+                    provider, hold_id=hold_id, should_clear=should_clear
+                )
+            except TypeError as error:
+                if "should_clear" not in str(error):
+                    raise
+                guard.clear_session_evidence(provider, hold_id=hold_id)
     except PersistenceError:
         return
 
@@ -332,6 +351,7 @@ def _build_service(
     include_acquisition: bool,
     requester: str | None = None,
     network_budget_owner: ProviderNetworkPolicy | None = None,
+    publish_readonly_on_init: bool = True,
 ) -> NewsclipService:
     with ExitStack() as rollback:
         service = _compose_service(
@@ -341,6 +361,7 @@ def _build_service(
             rollback=rollback,
             requester=requester,
             network_budget_owner=network_budget_owner,
+            publish_readonly_on_init=publish_readonly_on_init,
         )
         # The completed service owns its transports from this point onward.
         rollback.pop_all()
@@ -361,6 +382,7 @@ def _compose_service(
     rollback: ExitStack,
     requester: str | None = None,
     network_budget_owner: ProviderNetworkPolicy | None = None,
+    publish_readonly_on_init: bool = True,
 ) -> NewsclipService:
     registry = build_registry()
     enabled_keys = set(registry.keys())
@@ -397,6 +419,7 @@ def _compose_service(
         retain_success_artifacts=os.environ.get("NEWSCLIP_LIVE_MODE")
         in {"warm", "cold"},
     )
+    rollback.callback(_close_after_build_failure, runtime_trace.close)
     if os.environ.get("NEWSCLIP_LIVE_MODE") not in {"warm", "cold"}:
         # Live gates own their per-invocation trace root until the verdict.
         prune_runtime_traces(trace_root, current_run_id=run_id)
@@ -765,6 +788,7 @@ def _compose_service(
             archive_path,
             registry=registry,
             extractor=extractor,
+            publish_on_init=publish_readonly_on_init,
             readonly_export_path=shared_archive_readonly_path(),
         )
     construction_context = copy_context()
@@ -795,9 +819,7 @@ def _compose_service(
                 )
             ),
             evidence_root=(
-                trace_root / "incidents"
-                if os.environ.get("NEWSCLIP_INVOCATION_ID")
-                else None
+                trace_root / "incidents" if live_invocation_mirror_enabled() else None
             ),
         ),
         keeper_outcomes=KeeperOutcomeStore(
@@ -812,8 +834,10 @@ def _compose_service(
         # Session-evidence holds clear on the verification event itself
         # (ARCHITECTURE, "Session upkeep"). Guard construction is deferred to the rare
         # verification moment rather than paid on every service build.
-        on_session_verified=lambda provider, hold_id: construction_context.copy().run(
-            _clear_session_evidence_hold, provider, hold_id
+        on_session_verified=lambda provider, hold_id, should_clear=None: (
+            construction_context.copy().run(
+                _clear_session_evidence_hold, provider, hold_id, should_clear
+            )
         ),
         session_evidence_target=lambda provider: construction_context.copy().run(
             _session_evidence_target, provider
@@ -825,6 +849,7 @@ def _compose_service(
         transport_browser_first=pin_resolver.browser_first,
         export_root=data_root / "exports",
         auto_archive_get=auto_archive_get,
+        runtime_trace=runtime_trace,
     )
     return service
 

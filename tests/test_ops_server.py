@@ -663,3 +663,207 @@ def test_heal_state_returns_current_result_before_callback_and_ignores_stale() -
         "status": "completed",
         "result": {"action": "second", "exit_code": 0},
     }
+
+
+# --- Wave 2 Slice 2C hardening ----------------------------------------------
+
+
+def test_start_heal_rejects_unconfigured_provider_without_spawning(
+    monkeypatch,
+) -> None:
+    pytest.importorskip("anyio")
+    pytest.importorskip("mcp")
+    import anyio
+
+    from newsclip.ops_server import build_ops_server
+
+    runner = RecordingRunner()
+    adapter = OpsAdapter(runner=runner)
+
+    direct = adapter.start_heal("notaprovider", allow_credential_mint=True)
+    assert direct["ok"] is False
+    assert direct["category"] == "usage"
+    assert direct["exit_code"] == 2
+    assert isinstance(direct["detail"], str) and direct["detail"]
+    assert runner.calls == []
+    assert adapter._heals == {}  # noqa: SLF001
+    assert adapter.heal_state("notaprovider") is None
+
+    # A built-in provider excluded by allowlist is also unconfigured.
+    monkeypatch.setenv("NEWSCLIP_PROVIDER_ALLOWLIST", "wsj")
+    server = build_ops_server(adapter)
+    result = anyio.run(lambda: server.call_tool("heal", {"provider": "ft"}))
+    assert result.is_error is True
+    assert result.structured_content["ok"] is False
+    assert result.structured_content["category"] == "usage"
+    assert result.structured_content["exit_code"] == 2
+    assert isinstance(result.structured_content["detail"], str)
+    assert runner.calls == []
+    assert adapter._heals == {}  # noqa: SLF001
+
+
+def test_synchronous_ops_verbs_are_bounded_by_worker_dispatcher(
+    monkeypatch,
+) -> None:
+    pytest.importorskip("anyio")
+    pytest.importorskip("mcp")
+    import anyio
+
+    from newsclip.health import FleetHealth
+    from newsclip.mcp_server import WorkerDispatcher
+    from newsclip.ops_server import build_ops_server
+
+    class TrackingDispatcher(WorkerDispatcher):
+        def __init__(self, capacity: int) -> None:
+            super().__init__(capacity)
+            self.run_count = 0
+            self.max_in_flight = 0
+
+        async def run(self, work):
+            self.run_count += 1
+
+            def wrapped():
+                self.max_in_flight = max(self.max_in_flight, self.in_flight)
+                return work()
+
+            return await super().run(wrapped)
+
+    first_started = threading.Event()
+    release_first = threading.Event()
+    second_started = threading.Event()
+    call_index = 0
+    call_lock = threading.Lock()
+
+    def gating_runner(
+        args: list[str], stdin: bytes | None, timeout: float
+    ) -> CommandOutcome:
+        nonlocal call_index
+        with call_lock:
+            call_index += 1
+            idx = call_index
+        if idx == 1:
+            first_started.set()
+            release_first.wait(timeout=5)
+        elif idx == 2:
+            second_started.set()
+        return CommandOutcome(exit_code=0, stdout=json.dumps({"ok": True}))
+
+    monkeypatch.setattr(
+        "newsclip.health.collect_fleet_health",
+        lambda: FleetHealth(providers=()),
+    )
+    monkeypatch.setattr(
+        "newsclip.secret_reference.OpSecretReader.read",
+        lambda self, ref: "[]",
+    )
+
+    dispatcher = TrackingDispatcher(capacity=1)
+    server = build_ops_server(OpsAdapter(runner=gating_runner), dispatcher=dispatcher)
+
+    async def exercise() -> None:
+        async def first_check() -> None:
+            await server.call_tool("provider_check", {"provider": "wsj"})
+
+        async def second_check() -> None:
+            await server.call_tool("provider_check", {"provider": "ft"})
+
+        async with anyio.create_task_group() as tasks:
+            tasks.start_soon(first_check)
+            while not first_started.is_set():
+                await anyio.sleep(0.01)
+            tasks.start_soon(second_check)
+            await anyio.sleep(0.05)
+            # Capacity 1 must hold the second call until the first finishes.
+            assert not second_started.is_set()
+            assert dispatcher.in_flight == 1
+            release_first.set()
+
+        assert second_started.is_set()
+        assert dispatcher.max_in_flight == 1
+
+        before = dispatcher.run_count
+        await server.call_tool("health", {})
+        await server.call_tool(
+            "session_promote", {"provider": "wsj", "op_reference": "op://v/i/f"}
+        )
+        await server.call_tool(
+            "acknowledge_hold",
+            {"provider": "wsj", "hold_id": "guard-0123456789abcdef"},
+        )
+        # health (1) + OpSecretReader.read (1) + promote (1) + acknowledge (1) = 4
+        assert dispatcher.run_count - before == 4
+
+    anyio.run(exercise)
+
+
+def test_ops_lifespan_closes_adapter_executor_on_shutdown(monkeypatch) -> None:
+    pytest.importorskip("anyio")
+    fastmcp = pytest.importorskip("fastmcp")
+    import anyio
+    from starlette.testclient import TestClient
+
+    from newsclip.ops_server import build_ops_app, build_ops_server
+
+    adapter = OpsAdapter(runner=RecordingRunner())
+    close_calls = 0
+    original_close = adapter.close
+
+    def tracked_close() -> None:
+        nonlocal close_calls
+        close_calls += 1
+        original_close()
+
+    adapter.close = tracked_close  # type: ignore[method-assign]
+    server = build_ops_server(adapter)
+
+    async def exercise() -> None:
+        async with fastmcp.Client(server) as client:
+            assert adapter._executor._shutdown is False  # noqa: SLF001
+            await client.list_tools()
+
+    anyio.run(exercise)
+    assert close_calls == 1
+    assert adapter._executor._shutdown is True  # noqa: SLF001
+    # close() must be idempotent.
+    adapter.close()
+    assert adapter._executor._shutdown is True  # noqa: SLF001
+
+    # Also verify build_ops_app() wires lifespan shutdown cleanly.
+    created: list[OpsAdapter] = []
+    real_ops_adapter = OpsAdapter
+
+    def capture_adapter(*args, **kwargs):
+        instance = real_ops_adapter(*args, **kwargs)
+        created.append(instance)
+        return instance
+
+    monkeypatch.setattr("newsclip.ops_server.OpsAdapter", capture_adapter)
+    monkeypatch.setenv("NEWSCLIP_OPS_BEARER_TOKEN", "ops-bearer")
+    app = build_ops_app(public_token="public-bearer")
+    with TestClient(app) as client:
+        response = client.get("/health")
+        assert response.status_code == 200
+        assert len(created) == 1
+        assert created[0]._executor._shutdown is False  # noqa: SLF001
+    assert created[0]._executor._shutdown is True  # noqa: SLF001
+
+
+@pytest.mark.parametrize("empty_stdout", ["", "   \n\t  "])
+def test_empty_stdout_on_zero_exit_is_worker_failure(empty_stdout: str) -> None:
+    pytest.importorskip("anyio")
+    pytest.importorskip("mcp")
+    import anyio
+
+    from newsclip.ops_server import build_ops_server
+
+    outcome = CommandOutcome(exit_code=0, stdout=empty_stdout)
+    payload = outcome.payload()
+    assert payload["ok"] is False
+    assert payload["category"] == "transport"
+    assert payload["exit_code"] == 0
+    assert isinstance(payload["detail"], str) and payload["detail"]
+
+    server = build_ops_server(OpsAdapter(runner=RecordingRunner(outcome)))
+    result = anyio.run(lambda: server.call_tool("provider_check", {"provider": "wsj"}))
+    assert result.is_error is True
+    assert result.structured_content == payload

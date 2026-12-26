@@ -7,8 +7,11 @@ import os
 import re
 import secrets
 import stat
+from collections.abc import Callable, Iterable
+from contextlib import AbstractContextManager
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
 import account_connections as sharing
 from signin_window.state import read_private_file as _read_private_file
@@ -27,7 +30,7 @@ _MAX_MANIFEST_BYTES = 1024 * 1024
 _MAX_RECORD_BYTES = 1024 * 1024
 
 
-def read_private_file(path, *, max_bytes):
+def read_private_file(path: Path, *, max_bytes: int) -> bytes:
     info = path.lstat()
     if (
         not stat.S_ISREG(info.st_mode)
@@ -38,7 +41,7 @@ def read_private_file(path, *, max_bytes):
     return _read_private_file(path, max_bytes=max_bytes)
 
 
-def _selection(row):
+def _selection(row: dict[str, Any]) -> sharing.Selection:
     value = row["selection"]
     return sharing.Selection(
         sharing.Choice(value["owner"], value["grant"]) if value else None,
@@ -46,7 +49,7 @@ def _selection(row):
     )
 
 
-def _save_selection(row, value):
+def _save_selection(row: dict[str, Any], value: sharing.Selection) -> None:
     row.update(
         selection={"owner": value.choice.owner, "grant": value.choice.grant_revision}
         if value.choice
@@ -55,11 +58,11 @@ def _save_selection(row, value):
     )
 
 
-def _grant(row):
+def _grant(row: str | None) -> sharing.Grant | None:
     return sharing.Grant(row, _USE) if row is not None else None
 
 
-def _rules(operation, *args, **kwargs):
+def _rules[T](operation: Callable[..., T], *args: Any, **kwargs: Any) -> T:
     try:
         return operation(*args, **kwargs)
     except sharing.ConnectionError as error:
@@ -73,9 +76,9 @@ class Admission:
     selected: sharing.Selection
 
     @property
-    def owner(self):
+    def owner(self) -> str:
         assert self.selected.choice is not None
-        return self.selected.choice.owner
+        return str(self.selected.choice.owner)
 
 
 class SubscriptionAccess:
@@ -87,21 +90,21 @@ class SubscriptionAccess:
     stays stopped and requires recovery, never reconstruction around old authority.
     """
 
-    def __init__(self, root: Path, users_path: Path):
+    def __init__(self, root: Path, users_path: Path) -> None:
         self.parent = Path(root)
         self.root = self.parent / "subscription-access"
         self.marker = self.parent / ".subscription-access-adopted"
         self.users_path = users_path
 
-    def lock(self):
+    def lock(self) -> AbstractContextManager[None]:
         return exclusive_lock(
             self.parent / ".subscription-access.lock", timeout_seconds=10
         )
 
-    def users(self):
+    def users(self) -> set[str]:
         return {user.id for user in load_users(self.users_path)}
 
-    def _private_directory(self):
+    def _private_directory(self) -> None:
         info = self.root.lstat()
         if (
             not stat.S_ISDIR(info.st_mode)
@@ -111,7 +114,7 @@ class SubscriptionAccess:
             raise ValueError("private directory required")
 
     @staticmethod
-    def _validate_manifest_data(value):
+    def _validate_manifest_data(value: Any) -> dict[str, Any]:
         if (
             not isinstance(value, dict)
             or set(value) != {"version", "users", "providers"}
@@ -134,7 +137,7 @@ class SubscriptionAccess:
             raise ValueError("invalid providers")
         return value
 
-    def _manifest(self):
+    def _manifest(self) -> dict[str, Any]:
         self._private_directory()
         value = json.loads(
             read_private_file(
@@ -144,14 +147,14 @@ class SubscriptionAccess:
         return self._validate_manifest_data(value)
 
     @classmethod
-    def _encode_manifest(cls, value) -> bytes:
+    def _encode_manifest(cls, value: dict[str, Any]) -> bytes:
         cls._validate_manifest_data(value)
         encoded = json.dumps(value).encode()
         if len(encoded) > _MAX_MANIFEST_BYTES:
             raise ValueError("manifest exceeds size limit")
         return encoded
 
-    def bootstrap(self, providers):
+    def bootstrap(self, providers: Iterable[str]) -> None:
         """Adopt without touching credentials, controls, archives, holds or budgets."""
         self.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
         try:
@@ -214,7 +217,7 @@ class SubscriptionAccess:
             ) from None
 
     @staticmethod
-    def _initial(user, providers):
+    def _initial(user: str, providers: Iterable[str]) -> bytes:
         return json.dumps(
             {
                 "version": 1,
@@ -229,10 +232,10 @@ class SubscriptionAccess:
             }
         ).encode()
 
-    def path(self, user):
+    def path(self, user: str) -> Path:
         return self.root / (require_user(user) + ".json")
 
-    def _read(self, user, *, adopted=True):
+    def _read(self, user: str, *, adopted: bool = True) -> dict[str, Any]:
         try:
             if adopted and read_private_file(self.marker, max_bytes=16) != b"1\n":
                 raise ValueError("missing adoption marker")
@@ -297,28 +300,32 @@ class SubscriptionAccess:
                 "ask the administrator to recover them"
             ) from None
 
-    def _row(self, data, actor, provider):
+    def _row(self, data: dict[str, Any], actor: str, provider: str) -> dict[str, Any]:
         if not is_provider_key(provider):
             raise ValueError("invalid provider")
         try:
-            return data["providers"][provider]
+            row = data["providers"][provider]
+            assert isinstance(row, dict)
+            return row
         except KeyError:
             raise PersistenceError("publisher sharing controls not adopted") from None
 
-    def _write(self, actor, provider, data, row):
+    def _write(
+        self, actor: str, provider: str, data: dict[str, Any], row: dict[str, Any]
+    ) -> None:
         data["providers"][provider] = row
         encoded = json.dumps(data, sort_keys=True).encode()
         if len(encoded) > _MAX_RECORD_BYTES:
             raise ValueError("sharing record exceeds size limit")
         atomic_private_write(self.path(actor), encoded)
 
-    def _eligible(self, *actors):
+    def _eligible(self, *actors: str) -> None:
         if not set(actors) <= self.users():
             raise SessionRequiredError(
                 "subscription access requires current registered users"
             )
 
-    def _resolve(self, actor, provider):
+    def _resolve(self, actor: str, provider: str) -> Admission:
         self._eligible(actor)
         row = self._row(self._read(actor), actor, provider)
         selected = _selection(row)
@@ -331,20 +338,23 @@ class SubscriptionAccess:
         _rules(sharing.resolve, actor, selected, grant, capability="subscription")
         return Admission(actor, provider, selected)
 
-    def admit(self, actor, provider):
+    def admit(self, actor: str, provider: str) -> Admission:
         with self.lock():
             return self._resolve(actor, provider)
 
-    def revalidate(self, admitted):
+    def revalidate(self, admitted: Admission) -> None:
         with self.lock():
             if self._resolve(admitted.actor, admitted.provider) != admitted:
                 raise SessionRequiredError("account_changed")
 
-    def view(self, actor, provider):
+    def view(
+        self, actor: str, provider: str
+    ) -> tuple[dict[str, Any], list[tuple[str, str]], bool]:
         with self.lock():
             self._eligible(actor)
             row = self._row(self._read(actor), actor, provider)
-            offers, unavailable = [], False
+            offers: list[tuple[str, str]] = []
+            unavailable = False
             for owner in sorted(self.users() - {actor}):
                 try:
                     candidate = self._row(self._read(owner), owner, provider)
@@ -354,7 +364,12 @@ class SubscriptionAccess:
                     unavailable = True
             return row, offers, unavailable
 
-    def view_all(self, actor, providers):
+    def view_all(
+        self, actor: str, providers: Iterable[str]
+    ) -> tuple[
+        dict[str, tuple[dict[str, Any], list[tuple[str, str]], bool, bool]],
+        set[str],
+    ]:
         """Read one consistent sharing snapshot for all providers under one lock."""
         with self.lock():
             active_users = self.users()
@@ -408,7 +423,14 @@ class SubscriptionAccess:
                 snapshots[provider] = (row, offers, unavailable, admitted_ok)
             return snapshots, set(other_users)
 
-    def choose(self, actor, provider, owner, expected, grant):
+    def choose(
+        self,
+        actor: str,
+        provider: str,
+        owner: str,
+        expected: str,
+        grant: str | None,
+    ) -> None:
         with self.lock():
             self._eligible(actor, owner)
             data = self._read(actor)
@@ -431,7 +453,13 @@ class SubscriptionAccess:
             _save_selection(row, selected)
             self._write(actor, provider, data, row)
 
-    def share(self, owner, provider, member, expected):
+    def share(
+        self,
+        owner: str,
+        provider: str,
+        member: str,
+        expected: str | None,
+    ) -> None:
         with self.lock():
             self._eligible(owner, member)
             if owner == member:
@@ -452,7 +480,15 @@ class SubscriptionAccess:
             row["grants"][member] = grant.revision
             self._write(owner, provider, data, row)
 
-    def revoke(self, owner, provider, member, expected, *, leaving=False):
+    def revoke(
+        self,
+        owner: str,
+        provider: str,
+        member: str,
+        expected: str,
+        *,
+        leaving: bool = False,
+    ) -> None:
         with self.lock():
             # An owner may revoke a removed or damaged recipient without reading it.
             self._eligible(member if leaving else owner)

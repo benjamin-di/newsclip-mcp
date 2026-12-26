@@ -16,6 +16,14 @@ Existing archives are independent of subscription connection state. Upgrade
 remote clients for nullable `connect.expires_at`; requesting the permanent
 Connections page never starts or replaces a sign-in.
 
+Shared read-only archive snapshots published via
+`NEWSCLIP_SHARED_ARCHIVE_READONLY_PATH` export only accepted current articles
+and referenced fetch metadata (never rejected fetches or `raw_html_gzip`).
+Releases prior to `2.7.0` copied the full archive database into the read-only
+export path; if rolling back to a release earlier than `2.7.0`, unset
+`NEWSCLIP_SHARED_ARCHIVE_READONLY_PATH` and remove any exported snapshot before
+starting the older image.
+
 Gateway admission remains separate: browser authentication does not issue an
 agent grant, and changing audience/scope/group ceilings does not delete stored
 publisher credentials. Check the [remaining acceptance plan](../ROADMAP.md)

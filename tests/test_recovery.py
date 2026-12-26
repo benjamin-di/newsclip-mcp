@@ -313,3 +313,132 @@ def test_defer_transitions_orphaned_running_record_to_pending(tmp_path):
     assert deferred.health.next_attempt_at == until
     assert deferred.health.reason == "provider_held"
     assert deferred.reconciliation_started is True
+
+
+def test_claim_interrupted_resets_article_dispatched_only_after_session_loss(tmp_path):
+    # Crash in login phase (session_required=True): reconciliation gets one
+    # post-crash read-only article check.
+    login_crash = RecoveryStore(tmp_path / "login-crash", utc_now=lambda: NOW)
+    request(login_crash, uuid4())
+    claimed = login_crash.claim("bloomberg", "cli-first")
+    assert claimed is not None
+    dispatched = login_crash.mark_article_dispatched(claimed)
+    assert dispatched is not None and dispatched.article_dispatched is True
+    in_login = login_crash.require_session(dispatched)
+    assert in_login.session_required is True and in_login.article_dispatched is True
+
+    reconciled = login_crash.claim("bloomberg", "cli-reconcile")
+    assert reconciled is not None
+    assert reconciled.reconciliation_started is True
+    assert reconciled.article_dispatched is False
+
+    # Crash during article read (session_required=False): keep article_dispatched
+    # so reconciliation does not blindly replay the exact-URL read.
+    read_crash = RecoveryStore(tmp_path / "read-crash", utc_now=lambda: NOW)
+    request(read_crash, uuid4())
+    claimed_read = read_crash.claim("bloomberg", "cli-first")
+    assert claimed_read is not None
+    dispatched_read = read_crash.mark_article_dispatched(claimed_read)
+    assert dispatched_read is not None and dispatched_read.article_dispatched is True
+
+    reconciled_read = read_crash.claim("bloomberg", "cli-reconcile")
+    assert reconciled_read is not None
+    assert reconciled_read.reconciliation_started is True
+    assert reconciled_read.article_dispatched is True
+
+    # Pre-claim deferral of an orphaned login-phase RUNNING record matches claim():
+    # it sets reconciliation_started and clears article_dispatched.
+    orphaned_defer = RecoveryStore(tmp_path / "orphaned-defer", utc_now=lambda: NOW)
+    request(orphaned_defer, uuid4())
+    claimed_orphan = orphaned_defer.claim("bloomberg", "cli-first")
+    assert claimed_orphan is not None
+    gen = uuid4()
+    dispatched_orphan = orphaned_defer.mark_article_dispatched(
+        claimed_orphan, generation_id=gen
+    )
+    assert dispatched_orphan is not None
+    orphaned_defer.require_session(dispatched_orphan)
+    orphaned_defer.defer(
+        "bloomberg",
+        until=NOW + timedelta(minutes=10),
+        reason="connection_interactive",
+    )
+    deferred_orphan = orphaned_defer.load("bloomberg")
+    assert deferred_orphan is not None
+    assert deferred_orphan.reconciliation_started is True
+    assert deferred_orphan.article_dispatched is False
+    assert deferred_orphan.article_dispatched_generation_id is None
+
+    # Live post-claim deferral (interrupted_running=False) preserves dispatch state.
+    live_defer = RecoveryStore(tmp_path / "live-defer", utc_now=lambda: NOW)
+    request(live_defer, uuid4())
+    claimed_live = live_defer.claim("bloomberg", "cli-first")
+    assert claimed_live is not None
+    dispatched_live = live_defer.mark_article_dispatched(
+        claimed_live, generation_id=gen
+    )
+    assert dispatched_live is not None
+    live_defer.require_session(dispatched_live)
+    live_defer.defer(
+        "bloomberg",
+        until=NOW + timedelta(minutes=10),
+        reason="connection_interactive",
+        interrupted_running=False,
+    )
+    deferred_live = live_defer.load("bloomberg")
+    assert deferred_live is not None
+    assert deferred_live.reconciliation_started is True
+    assert deferred_live.article_dispatched is True
+    assert deferred_live.article_dispatched_generation_id == gen
+
+
+@pytest.mark.parametrize(
+    "settlement",
+    ["finish_ok", "finish_failed", "worker_failed", "article_verified", "second_crash"],
+)
+def test_terminal_settlements_omit_transient_dispatch_metadata(tmp_path, settlement):
+    import json
+
+    store = RecoveryStore(tmp_path / settlement, utc_now=lambda: NOW)
+    original = request(store, uuid4())
+    claimed = store.claim("bloomberg", "cli-first")
+    assert claimed is not None
+    marked = store.mark_article_dispatched(
+        claimed,
+        generation_id=uuid4(),
+        session_verified=True,
+        renewal_revision=3,
+    )
+    assert marked is not None
+    store.session_verified(marked, renewal_revision=3, hold_id="hold-1")
+    store.require_session(marked)
+
+    if settlement in {"finish_ok", "finish_failed"}:
+        store.finish(
+            marked,
+            reason=None if settlement == "finish_ok" else "session_required",
+            article_verified=settlement == "finish_ok",
+        )
+    elif settlement == "worker_failed":
+        store.worker_failed("bloomberg", original.health.request_id)
+    elif settlement == "article_verified":
+        store.defer(
+            "bloomberg",
+            until=NOW + timedelta(minutes=10),
+            reason="connection_interactive",
+            interrupted_running=False,
+        )
+        verified = store.article_verified("bloomberg", URL, verified_at=NOW)
+        assert verified is not None
+    else:
+        assert store.claim("bloomberg", "cli-reconcile") is not None
+        assert store.claim("bloomberg", "cli-second-crash") is None
+
+    raw = json.loads((store.root / "bloomberg.json").read_text())
+    transient = [
+        key
+        for key in raw
+        if key.startswith(("article_dispatched", "verified_"))
+        or key == "login_phase_entered"
+    ]
+    assert transient == []

@@ -69,6 +69,7 @@ from ..provider_config import ProviderSpec, load_provider_spec, validate_auth_su
 from ..session_cookies import (
     SessionCookieFormatError,
     SessionCookiesMissing,
+    cookie_domain_allowed,
     normalize_browser_cookie_export,
 )
 from ..timing import TimingStep, timing_step
@@ -991,10 +992,9 @@ class BloombergAcquisitionAdapter:
     def _provider_cookie(self, cookie: dict[str, object]) -> bool:
         """Whether one cookie belongs to this provider's configured domains."""
 
-        domain = str(cookie.get("domain") or "").lstrip(".").casefold()
-        return any(
-            domain == allowed or domain.endswith(f".{allowed}")
-            for allowed in self._cookie_domains
+        return cookie_domain_allowed(
+            str(cookie.get("domain") or ""),
+            self._cookie_domains,
         )
 
     def _challenge_cookie_present(self, browser: AuthBrowserSession) -> bool | None:

@@ -220,6 +220,79 @@ _SCHEMA = _SCHEMA_TEMPLATE.format(
     extraction_assessments_table=_EXTRACTION_ASSESSMENTS_TABLE,
     schema_version=SCHEMA_VERSION,
 )
+_READONLY_EXPORT_SCHEMA = """
+CREATE TABLE articles (
+    id TEXT PRIMARY KEY,
+    provider TEXT NOT NULL,
+    provider_article_id TEXT NOT NULL,
+    canonical_url TEXT NOT NULL,
+    headline TEXT NOT NULL,
+    authors_json TEXT NOT NULL,
+    published TEXT,
+    section TEXT,
+    current_extraction_id INTEGER NOT NULL,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    UNIQUE(provider, provider_article_id),
+    FOREIGN KEY(current_extraction_id) REFERENCES extractions(id)
+);
+
+CREATE INDEX articles_canonical_url ON articles(canonical_url);
+
+CREATE TABLE fetches (
+    id INTEGER PRIMARY KEY,
+    provider TEXT NOT NULL,
+    provider_article_id TEXT,
+    article_id TEXT,
+    final_url TEXT NOT NULL,
+    retrieved_at TEXT NOT NULL,
+    FOREIGN KEY(article_id) REFERENCES articles(id)
+);
+
+CREATE INDEX fetches_article_id ON fetches(article_id);
+CREATE INDEX fetches_final_url ON fetches(final_url);
+
+CREATE TABLE extractions (
+    id INTEGER PRIMARY KEY,
+    article_id TEXT NOT NULL,
+    fetch_id INTEGER NOT NULL,
+    extractor_name TEXT NOT NULL,
+    extractor_version TEXT NOT NULL,
+    policy_version TEXT NOT NULL,
+    assessment_schema_version INTEGER NOT NULL,
+    body_markdown TEXT NOT NULL,
+    metadata_json TEXT NOT NULL,
+    word_count INTEGER NOT NULL,
+    created_at TEXT NOT NULL,
+    UNIQUE(fetch_id, extractor_name, extractor_version, policy_version),
+    FOREIGN KEY(article_id) REFERENCES articles(id),
+    FOREIGN KEY(fetch_id) REFERENCES fetches(id)
+);
+
+CREATE INDEX extractions_article_id ON extractions(article_id);
+
+CREATE VIRTUAL TABLE article_fts USING fts5(
+    article_id UNINDEXED,
+    headline,
+    body_markdown,
+    tokenize = 'unicode61'
+);
+"""
+
+
+class ReadonlyExportError(PersistenceError):
+    """Post-commit readonly snapshot export failed after primary SQLite succeeded."""
+
+    def __init__(
+        self,
+        message: str = "readonly archive snapshot failed",
+        *,
+        operation: str,
+        article: Article | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.operation = operation
+        self.article = article
 
 
 class ArchiveStore:
@@ -233,12 +306,15 @@ class ArchiveStore:
         extractor: ExtractionEngine | None = None,
         fault_hook: Callable[[str], None] | None = None,
         initialize: bool = True,
+        publish_on_init: bool = True,
         readonly_export_path: Path | None = None,
     ) -> None:
         self.path = Path(path)
         self._registry = registry
         self._extractor = extractor
         self._fault_hook = fault_hook
+        self._publish_on_init = publish_on_init
+        self.last_readonly_export_error: str | None = None
         self._readonly_export_path = (
             Path(readonly_export_path) if readonly_export_path is not None else None
         )
@@ -247,13 +323,23 @@ class ArchiveStore:
                 self._readonly_export_path, operation="readonly export"
             )
         if initialize:
-            self._initialize()
+            self._initialize(publish_readonly=publish_on_init)
 
     @classmethod
-    def restore_file(cls, target: Path, source: Path) -> ArchiveIntegrity:
+    def restore_file(
+        cls,
+        target: Path,
+        source: Path,
+        *,
+        readonly_export_path: Path | None = None,
+    ) -> ArchiveIntegrity:
         """Restore an archive file without opening a possibly corrupted target first."""
 
-        store = cls(target, initialize=False)
+        store = cls(
+            target,
+            initialize=False,
+            readonly_export_path=readonly_export_path,
+        )
         store.restore(source)
         return store.integrity_check()
 
@@ -397,7 +483,7 @@ class ArchiveStore:
             connection.close()
             self._enforce_modes()
         if saved_article is not None:
-            self._refresh_readonly_snapshot()
+            self._refresh_readonly_snapshot(operation="save", article=saved_article)
         return saved_article
 
     def get(self, article_id: str) -> Article:
@@ -644,7 +730,7 @@ class ArchiveStore:
         finally:
             connection.close()
             self._enforce_modes()
-        self._refresh_readonly_snapshot()
+        self._refresh_readonly_snapshot(operation="rebuild_fts")
 
     def integrity_check(self) -> ArchiveIntegrity:
         connection = self._connect()
@@ -705,6 +791,7 @@ class ArchiveStore:
             source = self._connect()
             target = sqlite3.connect(temporary)
             source.backup(target)
+            target.execute("PRAGMA journal_mode=DELETE")
             target.commit()
             target.close()
             target = None
@@ -712,13 +799,14 @@ class ArchiveStore:
                 os.fsync(handle.fileno())
             os.chmod(temporary, 0o600)
             os.replace(temporary, destination)
+            temporary = None
             os.chmod(destination, 0o600)
             _fsync_directory(destination.parent)
         except PersistenceError:
-            _discard_temporary(temporary)
+            _discard_sqlite_temporary(temporary)
             raise
         except (sqlite3.Error, OSError) as error:
-            _discard_temporary(temporary)
+            _discard_sqlite_temporary(temporary)
             raise PersistenceError("archive backup failed") from error
         finally:
             if target is not None:
@@ -728,24 +816,56 @@ class ArchiveStore:
         return destination
 
     def restore(self, source: Path) -> None:
+        """Restore the archive from a quiescent SQLite backup file.
+
+        The backup source must be quiescent (no concurrent writers). Backups
+        created by :meth:`backup` use ``DELETE`` journal mode so they can be
+        restored directly from read-only (``0555``/``0444``) mounts.
+        """
         source_path = Path(source)
-        if source_path.resolve() == self.path.resolve():
+        resolved_source = source_path.resolve()
+        if any(
+            _same_filesystem_target(source_path, owned)
+            for owned in _sqlite_owned_paths(self.path)
+        ):
             raise PersistenceError("restore source must differ from archive")
+        if self._readonly_export_path is not None and any(
+            _same_filesystem_target(source_path, owned)
+            for owned in _sqlite_owned_paths(self._readonly_export_path)
+        ):
+            raise PersistenceError(
+                "restore source must differ from readonly archive export"
+            )
         source_connection: sqlite3.Connection | None = None
         staged: sqlite3.Connection | None = None
         destination: sqlite3.Connection | None = None
         staged_path: Path | None = None
         try:
-            source_connection = sqlite3.connect(
-                f"{source_path.resolve().as_uri()}?mode=ro", uri=True
-            )
+            source_uri = f"{resolved_source.as_uri()}?mode=ro"
+            source_connection = sqlite3.connect(source_uri, uri=True)
             source_connection.row_factory = sqlite3.Row
-            # Keep validation and the backup copy on one immutable read
-            # snapshot, even if another process still has the source open.
-            source_connection.execute("BEGIN")
-            source_version = source_connection.execute(
-                "PRAGMA user_version"
-            ).fetchone()[0]
+            # Keep validation and the backup copy on one consistent read
+            # snapshot. Fall back to immutable=1 only for quiescent legacy
+            # WAL-header files on read-only mounts where SQLite cannot create
+            # a -shm sidecar and no recovery sidecars (-wal/-shm/-journal)
+            # exist. BEGIN alone is deferred, so include the first actual read.
+            try:
+                source_connection.execute("BEGIN")
+                source_version = source_connection.execute(
+                    "PRAGMA user_version"
+                ).fetchone()[0]
+            except sqlite3.OperationalError as error:
+                if not _is_legacy_readonly_wal_backup(resolved_source, error):
+                    raise
+                source_connection.close()
+                source_connection = sqlite3.connect(
+                    f"{source_uri}&immutable=1", uri=True
+                )
+                source_connection.row_factory = sqlite3.Row
+                source_connection.execute("BEGIN")
+                source_version = source_connection.execute(
+                    "PRAGMA user_version"
+                ).fetchone()[0]
             source_integrity = source_connection.execute(
                 "PRAGMA integrity_check"
             ).fetchone()[0]
@@ -827,7 +947,7 @@ class ArchiveStore:
             self._enforce_modes()
         if not self.integrity_check().ok:
             raise PersistenceError("restored archive failed integrity check")
-        self._refresh_readonly_snapshot()
+        self._refresh_readonly_snapshot(operation="restore")
 
     def export_markdown(self, article: Article, path: Path) -> Path:
         """Atomically export only the currently committed article revision."""
@@ -880,22 +1000,15 @@ class ArchiveStore:
                 destination.resolve(strict=True)
                 # New exports/backups may not exist. Other failures, including
                 # symlink loops, must not be hidden by non-strict resolution.
-            archive_paths = {
-                Path(os.path.abspath(self.path)),
-                self.path.resolve(),
-            }
-            archive_owned_paths = {
-                owned
-                for archive in archive_paths
-                for owned in (archive, Path(f"{archive}-wal"), Path(f"{archive}-shm"))
-            }
-            destination_paths = {
-                Path(os.path.abspath(destination)),
-                destination.resolve(),
-            }
+            archive_owned = _sqlite_owned_paths(self.path)
+            destination_owned = _sqlite_owned_paths(destination)
         except (OSError, RuntimeError) as error:
             raise PersistenceError(f"{operation} destination is invalid") from error
-        if not destination_paths.isdisjoint(archive_owned_paths):
+        if any(
+            _same_filesystem_target(dest_path, archive_path)
+            for dest_path in destination_owned
+            for archive_path in archive_owned
+        ):
             raise PersistenceError(
                 f"{operation} destination must differ from archive storage"
             )
@@ -920,7 +1033,7 @@ class ArchiveStore:
         finally:
             connection.close()
 
-    def _initialize(self) -> None:
+    def _initialize(self, *, publish_readonly: bool = True) -> None:
         lock = None
         try:
             self.path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -988,23 +1101,26 @@ class ArchiveStore:
         finally:
             if lock is not None:
                 lock.__exit__(None, None, None)
-        self._refresh_readonly_snapshot()
+        if publish_readonly:
+            self._refresh_readonly_snapshot(operation="initialize")
 
     def publish_readonly_snapshot(self) -> Path | None:
-        """Atomically publish a DELETE-mode, group-readable (0640) SQLite snapshot."""
+        """Atomically publish an accepted-only DELETE-mode (0640) snapshot."""
         if self._readonly_export_path is None:
             return None
         destination = self._readonly_export_path
-        self._reject_archive_owned_destination(destination, operation="readonly export")
-        if destination.is_symlink() or destination.parent.is_symlink():
-            raise PersistenceError(
-                "readonly snapshot destination must not be a symlink"
-            )
         temporary: Path | None = None
         source: sqlite3.Connection | None = None
         target: sqlite3.Connection | None = None
         lock = None
         try:
+            self._reject_archive_owned_destination(
+                destination, operation="readonly export"
+            )
+            if destination.is_symlink() or destination.parent.is_symlink():
+                raise PersistenceError(
+                    "readonly snapshot destination must not be a symlink"
+                )
             destination.parent.mkdir(mode=0o750, parents=True, exist_ok=True)
             os.chmod(destination.parent, 0o750)
             lock = exclusive_lock(
@@ -1024,9 +1140,179 @@ class ArchiveStore:
             temporary = Path(temporary_name)
             os.close(descriptor)
             source = self._connect()
+            source.execute("BEGIN")
             target = sqlite3.connect(temporary)
-            source.backup(target)
             target.execute("PRAGMA journal_mode=DELETE")
+            target.executescript(_READONLY_EXPORT_SCHEMA)
+            target.execute("PRAGMA foreign_keys=OFF")
+            exported_promotable_fetch_ids: dict[int, int] = {}
+            next_snapshot_fetch_id = 1
+            with target:
+                cursor = source.execute(
+                    "SELECT "
+                    "a.id, a.provider, a.provider_article_id, a.canonical_url, "
+                    "a.headline, a.authors_json, a.published, a.section, "
+                    "a.current_extraction_id, a.created_at, a.updated_at, "
+                    "e.id AS e_id, e.article_id AS e_article_id, "
+                    "e.fetch_id AS e_fetch_id, e.extractor_name, "
+                    "e.extractor_version, e.policy_version, "
+                    "e.assessment_schema_version, e.body_markdown, "
+                    "e.metadata_json, e.word_count, e.created_at AS e_created_at, "
+                    "f.id AS f_id, f.provider AS f_provider, "
+                    "f.provider_article_id AS f_provider_article_id, "
+                    "f.article_id AS f_article_id, f.final_url, f.retrieved_at, "
+                    "f.assessment_json AS f_assessment_json, "
+                    "ea.assessment_json "
+                    "FROM articles a "
+                    "JOIN extractions e ON e.id = a.current_extraction_id "
+                    "JOIN fetches f ON f.id = e.fetch_id "
+                    "JOIN extraction_assessments ea ON ea.extraction_id = e.id "
+                    "WHERE a.current_extraction_id IS NOT NULL "
+                    "ORDER BY a.id"
+                )
+                while True:
+                    batch = cursor.fetchmany(256)
+                    if not batch:
+                        break
+                    article_batch: list[tuple[Any, ...]] = []
+                    extraction_batch: list[tuple[Any, ...]] = []
+                    fetch_batch: list[tuple[Any, ...]] = []
+                    for row in batch:
+                        try:
+                            assessment = ArticleAssessment.model_validate_json(
+                                row["assessment_json"]
+                            )
+                        except ValidationError:
+                            continue
+                        if (
+                            not assessment.promotable
+                            or assessment.canonical_url is None
+                            or row["f_provider"] != row["provider"]
+                            or row["f_article_id"] != row["id"]
+                            or row["f_provider_article_id"]
+                            != row["provider_article_id"]
+                            or row["e_article_id"] != row["id"]
+                            or assessment.provider_article_id
+                            != row["provider_article_id"]
+                            or str(assessment.canonical_url) != row["canonical_url"]
+                        ):
+                            continue
+                        try:
+                            fetch_assessment: ArticleAssessment | None = (
+                                ArticleAssessment.model_validate_json(
+                                    row["f_assessment_json"]
+                                )
+                            )
+                        except ValidationError:
+                            fetch_assessment = None
+                        fetch_promotable = (
+                            fetch_assessment is not None
+                            and fetch_assessment.promotable
+                            and fetch_assessment.canonical_url is not None
+                            and fetch_assessment.provider_article_id
+                            == row["provider_article_id"]
+                            and str(fetch_assessment.canonical_url)
+                            == row["canonical_url"]
+                        )
+                        if fetch_promotable:
+                            source_fetch_id = int(row["f_id"])
+                            snapshot_fetch_id = exported_promotable_fetch_ids.get(
+                                source_fetch_id
+                            )
+                            if snapshot_fetch_id is None:
+                                snapshot_fetch_id = next_snapshot_fetch_id
+                                next_snapshot_fetch_id += 1
+                                exported_promotable_fetch_ids[source_fetch_id] = (
+                                    snapshot_fetch_id
+                                )
+                                fetch_batch.append(
+                                    (
+                                        snapshot_fetch_id,
+                                        row["f_provider"],
+                                        row["f_provider_article_id"],
+                                        row["f_article_id"],
+                                        row["final_url"],
+                                        row["retrieved_at"],
+                                    )
+                                )
+                        else:
+                            # Never copy IDs, URLs, or retrieval timestamps from a
+                            # non-promotable fetch row across the export boundary.
+                            snapshot_fetch_id = next_snapshot_fetch_id
+                            next_snapshot_fetch_id += 1
+                            fetch_batch.append(
+                                (
+                                    snapshot_fetch_id,
+                                    row["provider"],
+                                    row["provider_article_id"],
+                                    row["id"],
+                                    row["canonical_url"],
+                                    row["e_created_at"],
+                                )
+                            )
+                        article_batch.append(
+                            (
+                                row["id"],
+                                row["provider"],
+                                row["provider_article_id"],
+                                row["canonical_url"],
+                                row["headline"],
+                                row["authors_json"],
+                                row["published"],
+                                row["section"],
+                                row["current_extraction_id"],
+                                row["created_at"],
+                                row["updated_at"],
+                            )
+                        )
+                        extraction_batch.append(
+                            (
+                                row["e_id"],
+                                row["e_article_id"],
+                                snapshot_fetch_id,
+                                row["extractor_name"],
+                                row["extractor_version"],
+                                row["policy_version"],
+                                row["assessment_schema_version"],
+                                row["body_markdown"],
+                                row["metadata_json"],
+                                row["word_count"],
+                                row["e_created_at"],
+                            )
+                        )
+                    if article_batch:
+                        target.executemany(
+                            "INSERT INTO articles("
+                            "id, provider, provider_article_id, canonical_url, "
+                            "headline, authors_json, published, section, "
+                            "current_extraction_id, created_at, updated_at"
+                            ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                            article_batch,
+                        )
+                    if fetch_batch:
+                        target.executemany(
+                            "INSERT INTO fetches("
+                            "id, provider, provider_article_id, article_id, "
+                            "final_url, retrieved_at"
+                            ") VALUES (?, ?, ?, ?, ?, ?)",
+                            fetch_batch,
+                        )
+                    if extraction_batch:
+                        target.executemany(
+                            "INSERT INTO extractions("
+                            "id, article_id, fetch_id, extractor_name, "
+                            "extractor_version, policy_version, "
+                            "assessment_schema_version, body_markdown, "
+                            "metadata_json, word_count, created_at"
+                            ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                            extraction_batch,
+                        )
+                target.execute(_FTS_REBUILD_SQL)
+            target.execute("PRAGMA foreign_keys=ON")
+            if target.execute("PRAGMA foreign_key_check").fetchone():
+                raise PersistenceError(
+                    "readonly archive snapshot failed integrity check"
+                )
             target.commit()
             target.close()
             target = None
@@ -1035,14 +1321,16 @@ class ArchiveStore:
             os.chmod(temporary, 0o640)
             os.replace(temporary, destination)
             temporary = None
-            os.chmod(destination, 0o640)
             _fsync_directory(destination.parent)
-        except PersistenceError:
-            _discard_temporary(temporary)
+        except PersistenceError as error:
+            self.last_readonly_export_error = str(error)
+            _discard_sqlite_temporary(temporary)
             raise
         except (sqlite3.Error, OSError) as error:
-            _discard_temporary(temporary)
-            raise PersistenceError("readonly archive snapshot failed") from error
+            _discard_sqlite_temporary(temporary)
+            wrapped = PersistenceError("readonly archive snapshot failed")
+            self.last_readonly_export_error = str(wrapped)
+            raise wrapped from error
         finally:
             if target is not None:
                 target.close()
@@ -1050,11 +1338,26 @@ class ArchiveStore:
                 source.close()
             if lock is not None:
                 lock.__exit__(None, None, None)
+        self.last_readonly_export_error = None
         return destination
 
-    def _refresh_readonly_snapshot(self) -> None:
-        if self._readonly_export_path is not None:
+    def _refresh_readonly_snapshot(
+        self,
+        *,
+        operation: str = "refresh",
+        article: Article | None = None,
+    ) -> None:
+        if self._readonly_export_path is None:
+            return
+        try:
             self.publish_readonly_snapshot()
+        except (PersistenceError, OSError) as error:
+            self.last_readonly_export_error = str(error)
+            raise ReadonlyExportError(
+                str(error),
+                operation=operation,
+                article=article,
+            ) from error
 
     def _connect(self) -> sqlite3.Connection:
         try:
@@ -1276,9 +1579,13 @@ class ArchiveStore:
                 word_count=row["word_count"],
             )
         for row in connection.execute(
-            "SELECT ea.assessment_json, e.id AS extraction_id, "
-            "a.current_extraction_id, a.provider AS article_provider, "
-            "a.provider_article_id, a.canonical_url, f.provider AS fetch_provider "
+            "SELECT ea.assessment_json, "
+            "e.id AS extraction_id, "
+            "a.id AS article_id, a.current_extraction_id, "
+            "a.provider AS article_provider, "
+            "a.provider_article_id, a.canonical_url, "
+            "f.provider AS fetch_provider, f.article_id AS fetch_article_id, "
+            "f.provider_article_id AS fetch_provider_article_id "
             "FROM extraction_assessments ea "
             "JOIN extractions e ON e.id = ea.extraction_id "
             "JOIN articles a ON a.id = e.article_id "
@@ -1290,12 +1597,20 @@ class ArchiveStore:
                 raise PersistenceError(
                     "archived extraction assessment mismatches its article"
                 )
+            if is_current and (
+                not assessment.promotable
+                or assessment.canonical_url is None
+                or row["fetch_article_id"] != row["article_id"]
+                or row["fetch_provider_article_id"] != row["provider_article_id"]
+                or assessment.provider_article_id != row["provider_article_id"]
+                or str(assessment.canonical_url) != row["canonical_url"]
+            ):
+                raise PersistenceError(
+                    "archived extraction assessment mismatches its article"
+                )
             if assessment.promotable and (
                 assessment.canonical_url is None
                 or assessment.provider_article_id != row["provider_article_id"]
-                or (
-                    is_current and str(assessment.canonical_url) != row["canonical_url"]
-                )
             ):
                 raise PersistenceError(
                     "archived extraction assessment mismatches its article"
@@ -1583,6 +1898,55 @@ JOIN fetches f ON f.id = e.fetch_id
 """
 
 
+def _existing_ancestor_and_tail(path: Path) -> tuple[Path, tuple[str, ...]]:
+    tail: list[str] = []
+    cursor = path
+    while not cursor.exists() and cursor != cursor.parent:
+        tail.append(cursor.name)
+        cursor = cursor.parent
+    return cursor, tuple(reversed(tail))
+
+
+def _same_filesystem_target(left: Path, right: Path) -> bool:
+    """Return True if two paths refer to the same file or bind-mounted target."""
+    left_abs = Path(os.path.abspath(left))
+    right_abs = Path(os.path.abspath(right))
+    left_resolved = left.resolve()
+    right_resolved = right.resolve()
+    if not {left_abs, left_resolved}.isdisjoint({right_abs, right_resolved}):
+        return True
+    for left_candidate in (left_abs, left_resolved):
+        left_ancestor, left_tail = _existing_ancestor_and_tail(left_candidate)
+        for right_candidate in (right_abs, right_resolved):
+            try:
+                if os.path.samefile(left_candidate, right_candidate):
+                    return True
+            except OSError:
+                pass
+            right_ancestor, right_tail = _existing_ancestor_and_tail(right_candidate)
+            if left_tail == right_tail:
+                try:
+                    if os.path.samefile(left_ancestor, right_ancestor):
+                        return True
+                except OSError:
+                    pass
+    return False
+
+
+def _sqlite_owned_paths(path: Path) -> tuple[Path, ...]:
+    candidates: list[Path] = []
+    for base in (Path(os.path.abspath(path)), path.resolve()):
+        for owned in (
+            base,
+            Path(f"{base}-wal"),
+            Path(f"{base}-shm"),
+            Path(f"{base}-journal"),
+        ):
+            if owned not in candidates:
+                candidates.append(owned)
+    return tuple(candidates)
+
+
 def _current_article(connection: sqlite3.Connection, article_id: str) -> Article:
     row = connection.execute(
         _CURRENT_ARTICLE_SQL + " WHERE a.id = ?", (article_id,)
@@ -1771,3 +2135,30 @@ def _discard_sqlite_temporary(path: Path | None) -> None:
         return
     for candidate in (path, Path(f"{path}-wal"), Path(f"{path}-shm")):
         _discard_temporary(candidate)
+
+
+def _is_legacy_readonly_wal_backup(path: Path, error: sqlite3.OperationalError) -> bool:
+    """True only for a quiescent WAL-header file blocked by read-only SHM creation.
+
+    Never treat a DELETE-mode database or any source with recovery sidecars
+    (``-wal``, ``-shm``, ``-journal``) as immutable: doing so would bypass
+    rollback-journal recovery and restore uncommitted pages.
+    """
+    if any(Path(f"{path}{suffix}").exists() for suffix in ("-wal", "-shm", "-journal")):
+        return False
+    error_code = getattr(error, "sqlite_errorcode", None)
+    readonly_rollback = getattr(sqlite3, "SQLITE_READONLY_ROLLBACK", 776)
+    if error_code is None or error_code == readonly_rollback:
+        return False
+    if (error_code & 0xFF) not in {sqlite3.SQLITE_READONLY, sqlite3.SQLITE_CANTOPEN}:
+        return False
+    try:
+        with path.open("rb") as handle:
+            header = handle.read(20)
+    except OSError:
+        return False
+    return (
+        len(header) == 20
+        and header[:16] == b"SQLite format 3\x00"
+        and header[18:20] == b"\x02\x02"
+    )

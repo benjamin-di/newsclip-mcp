@@ -7,13 +7,13 @@ import os
 import shlex
 import shutil
 import sys
-from collections.abc import Callable
-from contextlib import suppress
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager, suppress
 from contextvars import ContextVar
 from datetime import UTC, datetime
 from io import StringIO
 from pathlib import Path
-from typing import Annotated
+from typing import Annotated, Literal
 from uuid import uuid4
 
 if __name__ == "__main__":
@@ -51,6 +51,7 @@ from .composition import (
 from .composition import (
     build_service as _local_service,
 )
+from .doctor import build_doctor_report
 from .drift import DriftReport
 from .errors import (
     ContentNotFullError,
@@ -104,6 +105,7 @@ from .tenancy import (
     add_proxy_user,
     add_user,
     archive_file_path,
+    shared_archive_readonly_path,
     user_scope,
 )
 
@@ -126,6 +128,23 @@ _default_build_service = build_service
 
 def build_auth_service() -> Service:
     return _remote_client() or _local_auth_service()
+
+
+@contextmanager
+def _open_service(factory: Callable[[], Service]) -> Iterator[Service]:
+    service = factory()
+    remote = _remote_client()
+    try:
+        yield service
+    finally:
+        if service is not remote:
+            close = getattr(service, "close", None)
+            if callable(close):
+                with suppress(Exception):
+                    close()
+
+
+_LONG_LIVED_SERVER_COMMANDS = frozenset({"serve", "signin-service", "mcp", "mcp-http"})
 
 
 _MAX_COOKIE_IMPORT_BYTES = 1024 * 1024
@@ -217,11 +236,19 @@ def main(
         ctx.call_on_close(ctx.obj.close)
         client_context = _CLIENT.set(ctx.obj)
         ctx.call_on_close(lambda: _CLIENT.reset(client_context))
+    is_long_lived_server = ctx.invoked_subcommand in _LONG_LIVED_SERVER_COMMANDS
+    is_multi_user_server = ctx.invoked_subcommand in {"serve", "signin-service"} or (
+        ctx.invoked_subcommand == "mcp-http"
+        and bool(os.environ.get("NEWSCLIP_USERS_FILE"))
+    )
     try:
-        ctx.with_resource(user_scope(user))
+        ctx.with_resource(user_scope(None if is_multi_user_server else user))
     except ValueError as error:
         raise typer.BadParameter(str(error)) from error
-    _prepare_timing_invocation()
+    if is_long_lived_server:
+        _clear_owned_timing_invocation()
+    else:
+        _prepare_timing_invocation()
     if ctx.invoked_subcommand is None:
         _execute(
             lambda: _search_workflow(
@@ -243,6 +270,13 @@ def _prepare_timing_invocation() -> None:
     if "NEWSCLIP_INVOCATION_ID" not in os.environ or owner == current_pid:
         os.environ["NEWSCLIP_INVOCATION_ID"] = f"cli-{uuid4().hex}"
         os.environ["NEWSCLIP_INVOCATION_OWNER_PID"] = current_pid
+
+
+def _clear_owned_timing_invocation() -> None:
+    """Drop a CLI invocation ID previously stamped by this process."""
+    if os.environ.get("NEWSCLIP_INVOCATION_OWNER_PID") == str(os.getpid()):
+        os.environ.pop("NEWSCLIP_INVOCATION_ID", None)
+        os.environ.pop("NEWSCLIP_INVOCATION_OWNER_PID", None)
 
 
 @app.command("login", hidden=True)
@@ -298,33 +332,33 @@ def login(
     def action() -> LoginResult | SessionHealth:
         if import_cookies is not None and import_cookies_stdin:
             raise UsageError("choose either --import-cookies or --import-stdin")
-        service = build_auth_service()
-        if (
-            import_cookies_stdin
-            and headless
-            and service.requires_browser_for_provider(provider)
-        ):
-            # Prepare/re-exec before consuming the pipe. The child inherits the
-            # unread descriptor; consuming first would leave browser imports at EOF.
-            _prepare_virtual_display(sys.argv, child_owns_invocation=True)
-        if import_cookies is not None:
-            payload = _read_cookie_payload(import_cookies)
-        elif import_cookies_stdin:
-            payload = _read_cookie_payload_stdin()
-        else:
-            payload = None
+        with _open_service(build_auth_service) as service:
+            if (
+                import_cookies_stdin
+                and headless
+                and service.requires_browser_for_provider(provider)
+            ):
+                # Prepare/re-exec before consuming the pipe. The child inherits the
+                # unread descriptor; consuming first would leave browser imports at EOF.
+                _prepare_virtual_display(sys.argv, child_owns_invocation=True)
+            if import_cookies is not None:
+                payload = _read_cookie_payload(import_cookies)
+            elif import_cookies_stdin:
+                payload = _read_cookie_payload_stdin()
+            else:
+                payload = None
 
-        def prepare_browser() -> None:
-            _prepare_virtual_display(sys.argv, child_owns_invocation=True)
+            def prepare_browser() -> None:
+                _prepare_virtual_display(sys.argv, child_owns_invocation=True)
 
-        effective_mode = _login_challenge_mode(challenge_mode)
-        return service.login(
-            provider,
-            headless=headless,
-            cookie_payload=payload,
-            challenge_mode=effective_mode,
-            before_browser=(prepare_browser if headless else None),
-        )
+            effective_mode = _login_challenge_mode(challenge_mode)
+            return service.login(
+                provider,
+                headless=headless,
+                cookie_payload=payload,
+                challenge_mode=effective_mode,
+                before_browser=(prepare_browser if headless else None),
+            )
 
     _execute(
         action,
@@ -430,7 +464,8 @@ def serve(
     from .standalone import run_server
 
     os.environ["NEWSCLIP_USERS_FILE"] = str(users_file.expanduser())
-    run_server(host=host, port=port)
+    with user_scope(None):
+        run_server(host=host, port=port)
 
 
 @app.command("signin-service")
@@ -446,7 +481,8 @@ def signin_service(
     from .signin import run_signin_service
 
     os.environ["NEWSCLIP_USERS_FILE"] = str(users_file.expanduser())
-    run_signin_service(host=host, port=port)
+    with user_scope(None):
+        run_signin_service(host=host, port=port)
 
 
 @app.command("maintenance-cycle")
@@ -472,12 +508,16 @@ def maintenance_cycle(
     def action():
         if _remote_client() is not None:
             raise UsageError("run maintenance locally on the server")
-        if mode not in {"keep", "check"}:
+        if mode == "keep":
+            validated_mode: Literal["keep", "check"] = "keep"
+        elif mode == "check":
+            validated_mode = "check"
+        else:
             raise UsageError("maintenance mode must be keep or check")
         result = run_maintenance_cycle(
             providers.split(),
             root=application_root("NEWSCLIP_STATE_HOME", ".local/state"),
-            mode=mode,
+            mode=validated_mode,
             timeout=timeout_seconds,
             max_age_hours=max_age_hours,
             check_interval=check_interval_seconds,
@@ -604,8 +644,12 @@ def session_status(
 ) -> None:
     """Show redacted provider session health."""
 
+    def action() -> SessionHealth:
+        with _open_service(build_auth_service) as service:
+            return service.session_status(provider)
+
     _execute(
-        lambda: build_auth_service().session_status(provider),
+        action,
         json_output=json_output,
         human_renderer=_render_session_health,
     )
@@ -854,14 +898,14 @@ def session_checkpoint(
     """Verify a stored session and emit redacted durability evidence."""
 
     def action() -> SessionCheckpoint:
-        service = build_auth_service()
-        if service.requires_browser_for_provider(provider):
-            _prepare_virtual_display(sys.argv, child_owns_invocation=True)
-        return service.session_checkpoint(
-            provider,
-            minimum_age_hours=minimum_age_hours,
-            expected_generation_fingerprint=expected_generation,
-        )
+        with _open_service(build_auth_service) as service:
+            if service.requires_browser_for_provider(provider):
+                _prepare_virtual_display(sys.argv, child_owns_invocation=True)
+            return service.session_checkpoint(
+                provider,
+                minimum_age_hours=minimum_age_hours,
+                expected_generation_fingerprint=expected_generation,
+            )
 
     _execute(
         action,
@@ -878,8 +922,12 @@ def session_reset(
 ) -> None:
     """Clear a terminal/cooldown state before another explicit login."""
 
+    def action() -> SessionHealth:
+        with _open_service(build_auth_service) as service:
+            return service.session_reset(provider)
+
     _execute(
-        lambda: build_auth_service().session_reset(provider),
+        action,
         json_output=json_output,
         human_renderer=lambda value: _render_session_action(
             value, "session state reset"
@@ -895,8 +943,12 @@ def session_clear(
 ) -> None:
     """Explicitly discard a provider session and its failure state."""
 
+    def action() -> SessionHealth:
+        with _open_service(build_auth_service) as service:
+            return service.session_clear(provider)
+
     _execute(
-        lambda: build_auth_service().session_clear(provider),
+        action,
         json_output=json_output,
         human_renderer=lambda value: _render_session_action(value, "session cleared"),
     )
@@ -910,8 +962,12 @@ def session_acknowledge(
 ) -> None:
     """Acknowledge a terminal/cooldown result without reading credentials."""
 
+    def action() -> SessionHealth:
+        with _open_service(build_auth_service) as service:
+            return service.session_acknowledge(provider)
+
     _execute(
-        lambda: build_auth_service().session_acknowledge(provider),
+        action,
         json_output=json_output,
         human_renderer=lambda value: _render_session_action(
             value, "session result acknowledged"
@@ -927,8 +983,12 @@ def browser_profile_reset(
 ) -> None:
     """Explicitly discard only a provider's retained browser profile."""
 
+    def action() -> SessionHealth:
+        with _open_service(build_auth_service) as service:
+            return service.browser_profile_reset(provider)
+
     _execute(
-        lambda: build_auth_service().browser_profile_reset(provider),
+        action,
         json_output=json_output,
         human_renderer=lambda value: _render_session_action(
             value, "browser profile reset"
@@ -1040,17 +1100,6 @@ def doctor(
         if client is not None:
             return client.doctor()
         registry = build_registry()
-        providers = tuple(provider.key for provider in registry)
-        browser_providers = tuple(
-            provider.key
-            for provider in registry
-            if provider.login_recipe is not None
-            or provider.capabilities.retrieval_transport == "browser"
-            or provider.capabilities.search_transport == "browser"
-            or bool(
-                BUILTIN_PROVIDER_REGISTRATIONS[provider.key].approved_challenge_vendors
-            )
-        )
         virtual_display_active = (
             os.environ.get("NEWSCLIP_VIRTUAL_DISPLAY") == "1" and display_is_usable()
         )
@@ -1063,10 +1112,9 @@ def doctor(
             ].check_credential_readiness
             if probe is not None:
                 readiness.append(probe())
-        return DoctorReport(
-            providers=providers,
-            browser_providers=browser_providers,
-            provider_readiness=tuple(readiness),
+        return build_doctor_report(
+            registry,
+            provider_readiness=readiness,
             browser_engine_available=browser_engine_available(),
             virtual_display_active=virtual_display_active,
             host_xvfb_available=host_xvfb_available,
@@ -1091,16 +1139,16 @@ def get_article(
     """Retrieve one verified full article without archiving it."""
 
     def action() -> Article:
-        service = build_service()
-        if service.requires_browser_for_url(url):
-            _prepare_virtual_display(sys.argv, child_owns_invocation=True)
-        return service.get(
-            url,
-            acquire_session=_session_acquirer(
-                service,
-                json_output=json_output,
-            ),
-        )
+        with _open_service(build_service) as service:
+            if service.requires_browser_for_url(url):
+                _prepare_virtual_display(sys.argv, child_owns_invocation=True)
+            return service.get(
+                url,
+                acquire_session=_session_acquirer(
+                    service,
+                    json_output=json_output,
+                ),
+            )
 
     _execute(
         action,
@@ -1128,18 +1176,17 @@ def save(
     """Retrieve, archive, and optionally export one verified full article."""
 
     def action() -> Article:
-        service = build_service()
-        if service.requires_browser_for_url(url):
-            _prepare_virtual_display(sys.argv, child_owns_invocation=True)
-        article = service.save(
-            url,
-            out=out,
-            acquire_session=_session_acquirer(
-                service,
-                json_output=json_output,
-            ),
-        )
-        return article
+        with _open_service(build_service) as service:
+            if service.requires_browser_for_url(url):
+                _prepare_virtual_display(sys.argv, child_owns_invocation=True)
+            return service.save(
+                url,
+                out=out,
+                acquire_session=_session_acquirer(
+                    service,
+                    json_output=json_output,
+                ),
+            )
 
     _execute(
         action,
@@ -1163,8 +1210,12 @@ def archive_search(
 ) -> None:
     """Search current accepted archive revisions offline."""
 
+    def action() -> list[Article]:
+        with _open_service(build_service) as service:
+            return service.archive_search(query, provider=provider)
+
     _execute(
-        lambda: build_service().archive_search(query, provider=provider),
+        action,
         json_output=json_output,
         human_renderer=lambda articles: _render_archive_search(articles, query=query),
     )
@@ -1179,8 +1230,12 @@ def archive_get(
 ) -> None:
     """Read a previously saved article without contacting its publisher."""
 
+    def action() -> Article:
+        with _open_service(build_service) as service:
+            return service.archive_get(article_id)
+
     _execute(
-        lambda: build_service().archive_get(article_id),
+        action,
         json_output=json_output,
         show_article_body=True,
     )
@@ -1196,8 +1251,12 @@ def reextract(
 ) -> None:
     """Re-extract an article from archived raw bytes only."""
 
+    def action() -> Article:
+        with _open_service(build_service) as service:
+            return service.reextract(article_id)
+
     _execute(
-        lambda: build_service().reextract(article_id),
+        action,
         json_output=json_output,
         human_renderer=lambda article: _render_article_action(
             article,
@@ -1212,8 +1271,12 @@ def archive_integrity(
 ) -> None:
     """Run SQLite integrity and foreign-key checks."""
 
+    def action() -> ArchiveIntegrity:
+        with _open_service(build_service) as service:
+            return service.archive_integrity()
+
     _execute(
-        lambda: build_service().archive_integrity(),
+        action,
         json_output=json_output,
         human_renderer=_render_archive_integrity,
     )
@@ -1225,8 +1288,12 @@ def archive_rebuild_fts(
 ) -> None:
     """Rebuild FTS solely from current accepted extractions."""
 
+    def action() -> ArchiveIntegrity:
+        with _open_service(build_service) as service:
+            return service.archive_rebuild_fts()
+
     _execute(
-        lambda: build_service().archive_rebuild_fts(),
+        action,
         json_output=json_output,
         human_renderer=lambda result: _render_archive_integrity(
             result,
@@ -1245,8 +1312,12 @@ def archive_backup(
 ) -> None:
     """Create a consistent SQLite backup."""
 
+    def action() -> ArchiveBackupResult:
+        with _open_service(build_service) as service:
+            return service.archive_backup(destination)
+
     _execute(
-        lambda: build_service().archive_backup(destination),
+        action,
         json_output=json_output,
         human_renderer=lambda result: _render_archive_backup(
             result,
@@ -1275,9 +1346,14 @@ def archive_restore(
         if client is not None:
             return client.archive_restore(source)
         if build_service is not _default_build_service:
-            return build_service().archive_restore(source)
+            with _open_service(build_service) as service:
+                return service.archive_restore(source)
         archive_path = archive_file_path()
-        return ArchiveStore.restore_file(archive_path, source)
+        return ArchiveStore.restore_file(
+            archive_path,
+            source,
+            readonly_export_path=shared_archive_readonly_path(),
+        )
 
     _execute(
         run,
@@ -1299,8 +1375,12 @@ def drift(
 ) -> None:
     """Re-assess archived raw fetches and report provider/extraction drift."""
 
+    def action() -> DriftReport:
+        with _open_service(build_service) as service:
+            return service.archive_drift(provider)
+
     _execute(
-        lambda: build_service().archive_drift(provider),
+        action,
         json_output=json_output,
         human_renderer=_render_drift_report,
     )
@@ -1339,10 +1419,11 @@ def mcp_http() -> None:
             if os.environ.get("NEWSCLIP_USERS_FILE"):
                 from .standalone import run_server
 
-                run_server(
-                    host=os.environ.get("NEWSCLIP_MCP_HOST", "127.0.0.1"),
-                    port=int(os.environ.get("NEWSCLIP_MCP_PORT", "8000")),
-                )
+                with user_scope(None):
+                    run_server(
+                        host=os.environ.get("NEWSCLIP_MCP_HOST", "127.0.0.1"),
+                        port=int(os.environ.get("NEWSCLIP_MCP_PORT", "8000")),
+                    )
                 return
             from .mcp_server import run_http
 
@@ -1375,7 +1456,30 @@ def _search_workflow(
     if query is None and not interactive:
         raise UsageError("a search query is required when input is not interactive")
 
-    service = build_service()
+    with _open_service(build_service) as service:
+        return _run_search_workflow(
+            service,
+            query=query,
+            sources=sources,
+            filters=filters,
+            select=select,
+            save_selected=save_selected,
+            json_output=json_output,
+            interactive=interactive,
+        )
+
+
+def _run_search_workflow(
+    service: Service,
+    *,
+    query: str | None,
+    sources: tuple[str, ...],
+    filters: SearchFilters,
+    select: int | None,
+    save_selected: bool,
+    json_output: bool,
+    interactive: bool,
+) -> SearchResponse | Article | None:
     provider_keys = sources or None
     # Discovery may be pure HTTP while selected results still need browser
     # retrieve (WSJ/Economist/Bloomberg). Prepare display once before search so

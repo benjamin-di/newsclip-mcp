@@ -8,16 +8,17 @@ import re
 import threading
 import time
 from collections import OrderedDict
-from collections.abc import Callable
-from contextlib import AsyncExitStack, asynccontextmanager
+from collections.abc import AsyncIterator, Callable, Iterable
+from contextlib import AsyncExitStack, ExitStack, asynccontextmanager, suppress
 from dataclasses import dataclass, field
 from pathlib import Path
 from secrets import token_urlsafe
-from typing import Any
+from typing import TYPE_CHECKING, Any
 from urllib.parse import urlsplit
 
 from pydantic import BaseModel, ConfigDict, Field, HttpUrl, ValidationError
 
+from .doctor import build_doctor_report
 from .errors import UsageError
 from .mcp_server import (
     McpSuccess,
@@ -37,6 +38,14 @@ from .results import public_error
 from .service import FederatedSearchPager, NewsclipService
 from .tenancy import User, application_root, load_users, require_user, user_scope
 
+if TYPE_CHECKING:
+    from anyio import CapacityLimiter
+    from starlette.requests import Request
+    from starlette.responses import Response
+    from starlette.types import Receive, Scope, Send
+
+    from .connections import Connections, ConnectionsConfig
+
 
 class Payload(BaseModel):
     model_config = ConfigDict(extra="forbid")
@@ -46,7 +55,7 @@ class SearchStart(FrozenModel):
     cursor: str
     page: SearchResponse
 
-    def public_dict(self):
+    def public_dict(self) -> dict[str, Any]:
         return self.model_dump(mode="json")
 
 
@@ -89,11 +98,11 @@ class Pager:
 class SharedWorkerDispatcher(WorkerDispatcher):
     """Bound each user before borrowing from the server-wide worker budget."""
 
-    def __init__(self, shared) -> None:
+    def __init__(self, shared: CapacityLimiter) -> None:
         super().__init__(capacity=4)
         self._shared = shared
 
-    async def run(self, work):
+    async def run[T](self, work: Callable[[], T]) -> T:
         from anyio import to_thread
 
         async with self._limiter:
@@ -136,9 +145,9 @@ class UserAuth:
         user: User,
         registry_path: Path,
         origin: str,
-        connections=None,
-        browser_app=None,
-        api_aliases=(),
+        connections: Connections | None = None,
+        browser_app: Any = None,
+        api_aliases: Iterable[str] = (),
     ) -> None:
         self.app, self.user, self.registry_path = app, user, registry_path
         self.connections = connections
@@ -151,7 +160,7 @@ class UserAuth:
             f"{value.scheme}://{value.netloc}".encode() for value in api_parts
         }
 
-    async def __call__(self, scope, receive, send) -> None:
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         if scope["type"] == "lifespan":
             await self.app(scope, receive, send)
             return
@@ -296,11 +305,11 @@ class ProxyUsers:
     user in the URL and do not accept a caller-controlled identity header.
     """
 
-    def __init__(self, app, header: bytes, users: set[str]) -> None:
+    def __init__(self, app: Any, header: bytes, users: set[str]) -> None:
         self.app, self.header, self.users = app, header, users
         self.state = app.state
 
-    async def __call__(self, scope, receive, send):
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         if scope["type"] in {"http", "websocket"} and (
             scope["path"] in {"/mcp", "/mcp/"} or scope["path"].startswith("/api/")
         ):
@@ -341,14 +350,13 @@ def build_standalone_app(
     login_token: str | None = None,
     service_factory: Callable[[str], NewsclipService] | None = None,
     backend_factory: Callable[[], Any] | None = None,
-    connections_config=None,
-    oidc_transport=None,
-):
-    from anyio import CapacityLimiter
+    connections_config: ConnectionsConfig | None = None,
+    oidc_transport: Any = None,
+) -> Any:
+    from anyio import CapacityLimiter, to_thread
     from signin_window.client import LoginClient
     from starlette.applications import Starlette
     from starlette.middleware import Middleware
-    from starlette.requests import Request
     from starlette.responses import JSONResponse
     from starlette.routing import Mount, Route
 
@@ -400,29 +408,59 @@ def build_standalone_app(
     secret = login_token or read_login_token()
     if len(secret) < 32:
         raise ValueError("login service token must contain at least 32 characters")
+    if connections_config is None:
+        with user_scope(None):
+            resolved_connections_config = ConnectionsConfig.from_env(browser_origin)
+    else:
+        resolved_connections_config = connections_config
     connections = Connections(
-        connections_config or ConnectionsConfig.from_env(browser_origin),
+        resolved_connections_config,
         registry_path,
         transport=oidc_transport,
     )
-    from .subscription_access import SubscriptionAccess
-    from .subscription_routing import SubscriptionRouting
-
-    with user_scope(None):
-        access = SubscriptionAccess(
-            application_root("NEWSCLIP_STATE_HOME", ".local/state"), registry_path
-        )
-    connections.access = access
-    routers = []
-    factory = service_factory or (lambda user: build_mcp_service(user=user))
+    routers: list[Any] = []
+    created_adapters: list[NewsclipMcp] = []
     applications: list[tuple[Any, NewsclipMcp]] = []
+
+    def _cleanup_resources() -> None:
+        close_connections = getattr(connections, "close", None)
+        if callable(close_connections):
+            with suppress(Exception):
+                close_connections()
+        for routing in routers:
+            with suppress(Exception):
+                routing.close()
+        for adapter in created_adapters:
+            with suppress(Exception):
+                close_adapter = getattr(adapter, "close", None)
+                if callable(close_adapter):
+                    close_adapter()
+                elif getattr(adapter, "_service", None) is not None:
+                    adapter._service_ready().close()
+
+    try:
+        from .subscription_access import SubscriptionAccess
+        from .subscription_routing import SubscriptionRouting
+
+        with user_scope(None):
+            access = SubscriptionAccess(
+                application_root("NEWSCLIP_STATE_HOME", ".local/state"), registry_path
+            )
+    except BaseException:
+        _cleanup_resources()
+        raise
+    connections.access = access
+    factory = service_factory or (
+        lambda user: build_mcp_service(user=user, publish_readonly_on_init=False)
+    )
     routes: list[Any] = []
     workers = CapacityLimiter(16)
 
-    def make_user_app(user: User):
+    def make_user_app(user: User) -> UserAuth:
         adapter = NewsclipMcp(
             lambda: factory(user.id), dispatcher=SharedWorkerDispatcher(workers)
         )
+        created_adapters.append(adapter)
         adapter.prepare()
         server = adapter.build_server()
         backend = (
@@ -452,7 +490,7 @@ def build_standalone_app(
                 McpSuccess[ConnectionInfo],
             )
 
-        async def api(request: Request):
+        async def api(request: Request) -> Response:
             operation = request.path_params["operation"]
             raw = bytearray()
             async for part in request.stream():
@@ -470,7 +508,7 @@ def build_standalone_app(
                 if operation in {"search", "search_start"}:
                     args = Search.model_validate(payload)
 
-                    def search(service):
+                    def search(service: NewsclipService) -> Any:
                         if operation == "search":
                             return service.search_many(
                                 args.query, args.filters, provider_keys=args.providers
@@ -478,27 +516,41 @@ def build_standalone_app(
                         pager = service.search_pager(
                             args.query, args.filters, provider_keys=args.providers
                         )
-                        first = pager.next_batch(args.filters.limit)
+                        try:
+                            first = pager.next_batch(args.filters.limit)
+                        except BaseException:
+                            pager.close()
+                            raise
                         cursor = token_urlsafe(24)
+                        evicted: list[Pager] = []
                         with pager_lock:
                             now = time.monotonic()
                             for key in list(pagers):
                                 if pagers[key].expires <= now:
-                                    del pagers[key]
+                                    evicted.append(pagers.pop(key))
                             while len(pagers) >= 16:
-                                pagers.popitem(last=False)
+                                _, oldest = pagers.popitem(last=False)
+                                evicted.append(oldest)
                             pagers[cursor] = Pager(pager, now + 600)
+                        for stale in evicted:
+                            stale.pager.close()
                         return SearchStart(cursor=cursor, page=first)
 
                     value = await adapter._call(operation, search)
                 elif operation == "search_next":
                     next_args = NextPage.model_validate(payload)
 
-                    def next_page(_service):
+                    def next_page(_service: NewsclipService) -> SearchResponse:
+                        expired: Pager | None = None
                         with pager_lock:
                             saved = pagers.get(next_args.cursor)
-                            if saved is None or saved.expires <= time.monotonic():
-                                raise UsageError("search expired; start a new search")
+                            if saved is not None and saved.expires <= time.monotonic():
+                                expired = pagers.pop(next_args.cursor, None)
+                                saved = None
+                        if expired is not None:
+                            expired.pager.close()
+                        if saved is None:
+                            raise UsageError("search expired; start a new search")
                         with saved.lock:
                             return saved.pager.next_batch(next_args.limit)
 
@@ -550,18 +602,9 @@ def build_standalone_app(
 
                     Payload.model_validate(payload)
 
-                    def report(service):
-                        registry = service._registry
-                        return DoctorReport(
-                            providers=tuple(provider.key for provider in registry),
-                            browser_providers=tuple(
-                                provider.key
-                                for provider in registry
-                                if provider.login_recipe is not None
-                                or provider.capabilities.retrieval_transport
-                                == "browser"
-                                or provider.capabilities.search_transport == "browser"
-                            ),
+                    def report(service: NewsclipService) -> DoctorReport:
+                        return build_doctor_report(
+                            service._registry,
                             browser_engine_available=browser_engine_available(),
                             virtual_display_active=bool(os.environ.get("DISPLAY")),
                             host_xvfb_available=which("Xvfb") is not None,
@@ -591,63 +634,101 @@ def build_standalone_app(
             app, user, registry_path, origin, connections, browser_app, aliases
         )
 
-    for user in users:
-        routes.append(Mount(f"/users/{user.id}", app=make_user_app(user)))
+    with ExitStack() as rollback:
+        rollback.callback(_cleanup_resources)
+        for user in users:
+            routes.append(Mount(f"/users/{user.id}", app=make_user_app(user)))
 
-    # Every registered service is built before shared readers can resolve an owner.
-    services = {
-        user.id: adapter._service_ready()
-        for user, (_app, adapter) in zip(users, applications, strict=True)
-    }
-    access.bootstrap(
-        {
-            provider.key
-            for service in services.values()
-            for provider in service._registry
+        # Every registered service is built before shared readers can resolve an owner.
+        services = {
+            user.id: adapter._service_ready()
+            for user, (_app, adapter) in zip(users, applications, strict=True)
         }
-    )
-    for actor, service in services.items():
-        routing = SubscriptionRouting(actor, service, access, services.__getitem__)
-        service._subscription_routing = routing
-        routers.append(routing)
-
-    async def health(_request: Request):
-        return JSONResponse({"status": "ok", "service": "newsclip"})
-
-    @asynccontextmanager
-    async def lifespan(_app):
-        try:
-            async with AsyncExitStack() as stack:
-                for app, _adapter in applications:
-                    await stack.enter_async_context(app.router.lifespan_context(app))
-                for relay in connections.relays.values():
-                    await stack.enter_async_context(relay.lifespan())
-                yield
-        finally:
-            for routing in routers:
-                routing.close()
-            for _app, adapter in applications:
-                adapter._service_ready().close()
-
-    routes.append(Route("/health", health))
-    routes.extend(connections.routes())
-    application = Starlette(
-        routes=routes,
-        lifespan=lifespan,
-        middleware=[Middleware(connections.auth.middleware)],
-    )
-    application.state.connections = connections
-    proxy_token = os.environ.get("NEWSCLIP_TRUSTED_PROXY_TOKEN", "")
-    if proxy_token:
-        if len(proxy_token) < 32:
-            raise ValueError("trusted proxy token must contain at least 32 characters")
-        header = os.environ.get("NEWSCLIP_TRUSTED_USER_HEADER", "X-Authenticated-User")
-        if re.fullmatch(r"[A-Za-z][A-Za-z0-9-]{0,63}", header) is None:
-            raise ValueError("trusted user header is invalid")
-        return ProxyUsers(
-            application, header.lower().encode("ascii"), {user.id for user in users}
+        if service_factory is None:
+            published_archives: set[Path] = set()
+            for service in services.values():
+                archive = getattr(service, "_archive", None)
+                if (
+                    archive is None
+                    or getattr(archive, "_readonly_export_path", None) is None
+                ):
+                    continue
+                resolved = archive.path.resolve()
+                if resolved in published_archives:
+                    continue
+                published_archives.add(resolved)
+                archive.publish_readonly_snapshot()
+        access.bootstrap(
+            {
+                provider.key
+                for service in services.values()
+                for provider in service._registry
+            }
         )
-    return application
+        for actor, service in services.items():
+            routing = SubscriptionRouting(actor, service, access, services.__getitem__)
+            service._subscription_routing = routing
+            routers.append(routing)
+
+        async def health(_request: Request) -> Response:
+            return JSONResponse({"status": "ok", "service": "newsclip"})
+
+        @asynccontextmanager
+        async def lifespan(_app: Any) -> AsyncIterator[None]:
+            close_connections = getattr(connections, "close", None)
+            try:
+                async with AsyncExitStack() as stack:
+                    for app, _adapter in applications:
+                        await stack.enter_async_context(
+                            app.router.lifespan_context(app)
+                        )
+                    for relay in connections.relays.values():
+                        await stack.enter_async_context(relay.lifespan())
+                    try:
+                        yield
+                    finally:
+                        if callable(close_connections):
+                            await to_thread.run_sync(close_connections)
+            finally:
+                if callable(close_connections):
+                    with suppress(Exception):
+                        close_connections()
+                for routing in routers:
+                    with suppress(Exception):
+                        routing.close()
+                for _app, adapter in applications:
+                    with suppress(Exception):
+                        close_adapter = getattr(adapter, "close", None)
+                        if callable(close_adapter):
+                            close_adapter()
+                        elif getattr(adapter, "_service", None) is not None:
+                            adapter._service_ready().close()
+
+        routes.append(Route("/health", health))
+        routes.extend(connections.routes())
+        application = Starlette(
+            routes=routes,
+            lifespan=lifespan,
+            middleware=[Middleware(connections.auth.middleware)],
+        )
+        application.state.connections = connections
+        proxy_token = os.environ.get("NEWSCLIP_TRUSTED_PROXY_TOKEN", "")
+        result: Any = application
+        if proxy_token:
+            if len(proxy_token) < 32:
+                raise ValueError(
+                    "trusted proxy token must contain at least 32 characters"
+                )
+            header = os.environ.get(
+                "NEWSCLIP_TRUSTED_USER_HEADER", "X-Authenticated-User"
+            )
+            if re.fullmatch(r"[A-Za-z][A-Za-z0-9-]{0,63}", header) is None:
+                raise ValueError("trusted user header is invalid")
+            result = ProxyUsers(
+                application, header.lower().encode("ascii"), {user.id for user in users}
+            )
+        rollback.pop_all()
+        return result
 
 
 def read_login_token() -> str:

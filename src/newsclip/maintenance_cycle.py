@@ -16,11 +16,11 @@ import subprocess
 import sys
 import tempfile
 import time
-from collections.abc import Callable, Iterator, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Literal
+from typing import Any, Literal
 
 from pydantic import ValidationError
 from signin_window.state import atomic_private_write, read_private_file
@@ -117,8 +117,8 @@ ENUMS = {
 }
 
 
-def project_verdict(data, recovery=False):
-    safe = {}
+def project_verdict(data: Mapping[str, Any], recovery: bool = False) -> dict[str, Any]:
+    safe: dict[str, Any] = {}
     for key, value in data.items():
         if value is None and (key in ENUMS or key == "automatic_recovery_due_at"):
             safe[key] = None
