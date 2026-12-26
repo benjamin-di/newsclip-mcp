@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "newsclip"
-version = "2.6.11"
+version = "2.6.12"
 description = "News search, verified subscription reading and private archiving"
 license = "MIT"
 license-files = ["LICENSE", "NOTICE"]
@@ -59,6 +59,7 @@ newsclip = "newsclip.entrypoint:run"
 dev = [
   "mypy>=1.18,<2",
   "pytest>=9.0.3,<10",
+  "pytest-xdist>=3.6",
   "ruff>=0.12,<1",
 ]
 transport-lab = [

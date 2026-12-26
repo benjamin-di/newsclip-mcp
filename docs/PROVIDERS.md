@@ -15,7 +15,7 @@ affect a provider independently of the installed software version.
 | The Economist (`economist`) | Session-backed HTML search | Retained browser | Existing subscription session |
 | New York Times (`nyt`) | Public browser search | Retained browser | Verified subscription session for full-content acceptance |
 | The Guardian (`guardian`) | Open Platform API | Open Platform API | Operator's registered API key and permissions |
-| AP News (`ap`) | Rolling news sitemap | HTTP | Public access |
+| AP News (`ap`) | Rolling news sitemap | HTTP with browser fallback | Public access |
 | Axios (`axios`) | Rolling news sitemap | HTTP with bounded browser fallback | Public national/Local articles; gated Pro routes unsupported |
 
 Rolling sitemaps cover a moving window rather than a publisher's historical

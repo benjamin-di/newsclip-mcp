@@ -25,6 +25,13 @@ previously verified session. A window opened before another session was
 activated cannot overwrite that newer session. Retained profiles use unique
 identifiers and the same profile locks as the reader.
 
+## Signing in on a phone
+
+On a phone, select the field on the remote page, then tap **Keyboard** to type
+or **Paste** to insert copied text. **Done** dismisses the keyboard without
+submitting. Use the page's own button to continue. **Zoom** enlarges the page,
+and dragging with one finger pans the view.
+
 ## Permission boundaries
 
 | Boundary | Authority it supplies | Authority it does not supply |
@@ -139,7 +146,8 @@ The user registry contains token hashes, not bearer tokens. The setup command
 writes generated tokens into private files; it does not print them. Each user's
 state and data live below `users/USER/` in the configured state and data roots.
 Requests cannot supply a filesystem path, user override, or browser profile.
-Article archives and search cursors are isolated alongside subscription state.
+Search cursors and subscription state stay separate for each user. Archives
+are private by default. An operator can enable a [shared archive](SHARING.md).
 
 New users require a server restart. Token rotation is checked on subsequent
 authenticated requests. Rotate with `newsclip users add USER --rotate --config

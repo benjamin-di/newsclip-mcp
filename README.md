@@ -1,217 +1,117 @@
-# Newsclip
+# Newsclip MCP
 
-Search, read and privately archive news through a command-line interface,
-Python API, or MCP server. Newsclip uses your existing subscriptions and public
-publisher endpoints. It returns an article only when its identity and full
-content pass the provider's verification checks.
+**Search news across 10 publishers, read full articles with your existing
+subscriptions, and keep a searchable archive.** Use Newsclip from an AI
+assistant over the Model Context Protocol (MCP), the command line, or Python.
 
-Subscription sign-in uses [signin-window](https://github.com/benjamin-di/signin-window):
-open a short-lived link and sign in on the publisher's page yourself. Newsclip
-keeps the verified session afterwards. It does not need your password in a
-configuration file or an assistant conversation.
+[Try a public search](#quick-start) · [Connect subscriptions](#connect-subscriptions) · [Publisher access](#publishers) · [PyPI](https://pypi.org/project/newsclip/)
 
-On a phone, select the field on the remote page, then tap **Keyboard** to type
-or **Paste** to insert copied text. **Done** dismisses the keyboard without
-submitting; use the page's own button to continue. **Zoom** enlarges the page,
-and dragging with one finger pans the view.
+> **You**  Find recent AP and CNBC coverage of the grid expansion. What changed
+> for households? Save the AP story.
+>
+> **Assistant**  AP reports that construction starts in June. CNBC says the
+> proposed rate increase still needs approval. The start date is set, but the
+> impact on bills is still uncertain. I saved the AP story.
+>
+> **You, later**  From my archive alone, when does construction start?
+>
+> **Assistant**  June, according to the saved AP article *Grid expansion gets
+> a start date*.
 
-- Ten built-in providers: Financial Times, WSJ, Bloomberg, CNBC, Reuters,
-  The Economist, The New York Times, The Guardian, AP News and Axios.
-- Fair federated search with source status, date filters and coverage limits.
-- Separate user tokens, sessions, retained browser profiles and SQLite archives.
-- Transient reading with `get`; durable storage and Markdown export with `save`.
-- Local CLI/Python access and authenticated HTTP/MCP access to the same core.
-- MIT-licensed original code, with synthetic tests and no bundled account data.
+*Illustrative conversation with invented stories.* Newsclip supplies the articles
+and source URLs. Your assistant compares them. Newsclip checks that each article
+matches the requested story and contains the full text before returning or
+saving it. A paywall preview fails that check.
 
 ## Quick start
 
-The reference server runs on Linux AMD64 with Docker Compose. Python 3.12+ and
-[uv](https://docs.astral.sh/uv/) are used for setup and the CLI. The sign-in
-viewer works in a browser or phone; the browser service itself runs on Linux.
+Try CNBC on Linux with [uv](https://docs.astral.sh/uv/). This local example
+uses Python 3.13 and needs no subscription, API key, or Docker setup.
 
 ```sh
-git clone https://github.com/benjamin-di/newsclip-mcp.git
-cd newsclip-mcp
-uv sync --locked --extra local --extra mcp --extra signin
-uv run python scripts/setup.py --user alice --user bob
-# Configure OIDC in .env as described in docs/DEPLOYMENT.md before startup.
-export NEWSCLIP_VERSION="$(python3 -c 'import tomllib; print(tomllib.load(open("pyproject.toml", "rb"))["project"]["version"])')"
-export VCS_REF="$(git rev-parse HEAD)" # required if Compose builds source images
-docker compose up -d
+uvx --python 3.13 --from 'newsclip[local]' newsclip search "energy" --source cnbc --limit 3 --json
 ```
 
-Setup writes private token files and configuration without printing secrets.
-Remote sign-in requires an OIDC provider such as Pocket ID and a verified
-identity-to-user binding. Open `/connections/` to manage your own subscriptions
-or explicitly use one another user shared with you;
-assistant API access remains separate from browser management. Sharing is selected
-per publisher, and saved articles always stay in your private archive. See
-[shared subscriptions](docs/SHARING.md).
-This identity check is required for every remote management attempt, including
-the viewer and its WebSocket. A copied link or MCP bearer grants no management
-authority. See the [permission boundaries](docs/AUTHENTICATION.md#permission-boundaries).
-Each person uses their own URL and token file:
+Look for headlines and URLs in `results`. If the list is empty, check `sources`
+for a publisher error. If the source is healthy, try a broader topic.
 
-```sh
-export NEWSCLIP_URL=http://127.0.0.1:8000/users/alice
-export NEWSCLIP_TOKEN_FILE="$PWD/local/tokens/alice.token"
+### Use your assistant
 
-uv run newsclip search "energy markets" --source ap --json
-uv run newsclip auth connect ft
-# Open the returned link, complete sign-in, then check the session.
-uv run newsclip auth status ft --json
-uv run newsclip get 'https://www.ft.com/content/<article-id>'
-uv run newsclip save 'https://www.ft.com/content/<article-id>' --out article.md
-uv run newsclip archive-search "energy" --json
+For a client that reads `mcpServers` JSON, add this entry to its configuration.
+The client starts Newsclip over standard input and output (stdio).
+
+```json
+{
+  "mcpServers": {
+    "newsclip_local": {
+      "command": "uvx",
+      "args": ["--python", "3.13", "--from", "newsclip[local,mcp]", "newsclip", "mcp"]
+    }
+  }
+}
 ```
 
-`get` does not archive. `save` commits the verified article and can additionally
-write a Markdown file on the CLI client's machine. Failed, partial and
-unauthorized pages never become archived articles. Use `archive-get ARTICLE_ID`
-to read a saved article without contacting its publisher.
+For Codex, add this to `~/.codex/config.toml` instead.
 
-The default deployment is reachable only on the server itself. For phone or
-remote-client access, configure an HTTPS public origin and reverse proxy as
-explained in [deployment](docs/DEPLOYMENT.md).
-
-## Install the CLI or Python package
-
-For an existing Newsclip server, install the client from
-[PyPI](https://pypi.org/project/newsclip/) with Python 3.12 or later:
-
-```sh
-pip install newsclip
-newsclip --help
-newsclip --server http://127.0.0.1:8000/users/alice \
-  --token-file /path/to/alice.token search "energy markets" --source ap --json
+```toml
+[mcp_servers.newsclip_local]
+command = "uvx"
+args = ["--python", "3.13", "--from", "newsclip[local,mcp]", "newsclip", "mcp"]
 ```
 
-The base package is a remote client and installs no publisher browser or sign-in
-runtime. For local Python/CLI use, install `newsclip[local]`; for the complete
-server use `newsclip[local,mcp,signin]` or the Compose setup above. Local use of a
-base-only installation reports the required extra.
+Reload the client and check that it lists seven Newsclip tools. Try these
+three prompts.
 
-The same package provides `newsclip.client.NewsclipClient` for Python programs.
-Use the Docker Compose quick start above for the complete server and sign-in
-browser setup.
+1. **Find** — “Search CNBC for energy. Show me up to three headlines and links.”
+2. **Read** — “Read the first article and summarize it. Include the source URL.”
+3. **Keep** — “Save that article. Then find it by title in my archive and reopen it.”
 
-## Interfaces
+Local tools run with your user account's access. Only connect clients you trust.
+By default, `get` reads without saving and `save` writes to a private SQLite
+archive. You can search and reopen saved articles without contacting publishers,
+or export them as Markdown. Server operators can enable automatic saving or
+a shared archive in [configuration](https://github.com/benjamin-di/newsclip-mcp/blob/main/docs/DEPLOYMENT.md#configuration).
 
-Retained diagnostics identify the installed application version, full source
-revision and an opaque process instance. Native MCP reports that same product
-version. Timing and browser traces retain their source fingerprints and read
-older records without assigning them the current build. Article, result and
-archive output keep their existing contracts.
+## Publishers
 
-Release images and distributions embed identity before installation; runtime
-environment variables cannot relabel them. Noneditable installations reject a
-missing or conflicting stamp. Editable development reports an explicit
-unknown revision. Direct source packages must first run
-`uv run python scripts/embed-build-identity.py <product-version> <full-revision>`.
-Direct image builds require `VERSION` and full `VCS_REF` build arguments.
+| Full article access | Publishers |
+| --- | --- |
+| Public | AP News, CNBC, Reuters, Axios (excluding Pro) |
+| Your subscription | Financial Times, The Wall Street Journal, Bloomberg, The Economist, The New York Times |
+| Registered API key and permissions | The Guardian |
 
-For MCP, connect your client to
-`http://127.0.0.1:8000/users/alice/mcp` with Alice's bearer token. The server
-exposes `search`, `get`, `save`, `archive_search`, `archive_get`, `reextract`,
-`session_status`, and `connect`. `connect` returns the owner's Connections page
-without starting or replacing sign-in (`expires_at` is `null` for that permanent
-page). Only the authenticated owner can press Connect. Upgrade clients with the
-server for this nullable response field. Read
-operations never submit credentials.
+Search and reading have different requirements. For example, you can search FT
+headlines before signing in. Bloomberg and The Economist also require a session
+for search. Some sources need a browser or only cover a rolling window.
+[Check access and coverage by publisher](https://github.com/benjamin-di/newsclip-mcp/blob/main/docs/PROVIDERS.md).
 
-Pocket ID establishes human browser identity. Agentgateway or another admission
-gateway separately checks an agent's audience, scopes, explicit grant and group
-ceiling. Newsclip then enforces the selected registered user's application
-credential and storage boundary. Saved publisher sessions establish provider
-access only for that user; signing in does not delegate the user's API access
-to an agent. Backend tokens do not encode OAuth scope policy, so protect direct
-backend routes from bypassing the gateway's admission decisions.
+## Connect subscriptions
 
-For Python:
+The standalone server adds an eighth tool, `connect`, for human sign-in.
+The local stdio setup above cannot open a sign-in window.
 
-```python
-from pathlib import Path
-from newsclip.client import NewsclipClient
+1. **Choose a server.** If you run your own, follow the
+   [setup guide](https://github.com/benjamin-di/newsclip-mcp/blob/main/docs/DEPLOYMENT.md)
+   for Linux AMD64, Docker Compose, HTTPS and an OpenID Connect (OIDC) provider.
+2. **Connect your client.** Use Streamable HTTP at your user URL plus `/mcp`
+   (for example, `https://reader.example.com/users/alice/mcp`). Configure your
+   bearer token in the client's secure authentication settings. Keep it out of chat.
+3. **Ask to connect a publisher.** Open the Connections page returned by
+   `connect`, authenticate, choose **Connect** and sign in on the publisher's
+   page yourself. Your assistant never needs your publisher password.
+4. **Try a story.** Ask your assistant to read a link your subscription covers.
+   If you see `not_entitled`, check the article's access requirements.
 
-with NewsclipClient(
-    "http://127.0.0.1:8000/users/alice",
-    Path("local/tokens/alice.token").read_text(),
-) as client:
-    response = client.search_many("energy markets", provider_keys=["ap"])
-    for result in response.results:
-        print(result.headline, result.url)
-```
-
-The local CLI and synchronous `NewsclipService` are also available without
-running an HTTP server. `newsclip --user alice ...` selects isolated local
-storage; it is an administrator/local-process option, not remote authorization.
-`newsclip mcp` serves local stdio MCP with the same local user's access.
-
-## Providers and limits
-
-See the [provider matrix](docs/PROVIDERS.md) for authentication, search coverage
-and retrieval behavior. A supported adapter cannot guarantee that a publisher
-will accept every network, account or browser. Articles outside a subscription
-are reported as `not_entitled`. Provider failures remain visible beside healthy
-search results.
-
-Newsclip is for content you are authorized to access. You supply the necessary
-subscriptions and API permissions. It does not purchase access, redistribute
-publisher content, or grant rights to that content through its software license.
+Use only content you are authorized to access. Newsclip does not grant access
+to paid content or rights to redistribute it.
 
 ## Documentation
 
-- [CLI reference](docs/CLI.md) and [Python/HTTP/MCP API](docs/API.md)
-- [Sign-in and user isolation](docs/AUTHENTICATION.md)
-- [Deployment, configuration, backups and upgrades](docs/DEPLOYMENT.md)
-- [Provider support and extension](docs/PROVIDERS.md)
-- [Architecture](ARCHITECTURE.md), [development](docs/DEVELOPMENT.md) and [roadmap](ROADMAP.md)
-- [Contributing](CONTRIBUTING.md), [security reporting](SECURITY.md) and [third-party notices](NOTICE)
+- [CLI and Markdown export](https://github.com/benjamin-di/newsclip-mcp/blob/main/docs/CLI.md) · [Python, HTTP and MCP](https://github.com/benjamin-di/newsclip-mcp/blob/main/docs/API.md)
+- [Sign-in and permissions](https://github.com/benjamin-di/newsclip-mcp/blob/main/docs/AUTHENTICATION.md) · [Shared subscriptions](https://github.com/benjamin-di/newsclip-mcp/blob/main/docs/SHARING.md)
+- [Deployment and backups](https://github.com/benjamin-di/newsclip-mcp/blob/main/docs/DEPLOYMENT.md) · [Upgrades](https://github.com/benjamin-di/newsclip-mcp/blob/main/docs/UPGRADING.md) · [Maintenance](https://github.com/benjamin-di/newsclip-mcp/blob/main/docs/MAINTENANCE.md)
+- [Architecture](https://github.com/benjamin-di/newsclip-mcp/blob/main/ARCHITECTURE.md) · [Roadmap](https://github.com/benjamin-di/newsclip-mcp/blob/main/ROADMAP.md) · [Development](https://github.com/benjamin-di/newsclip-mcp/blob/main/docs/DEVELOPMENT.md) · [Contributing](https://github.com/benjamin-di/newsclip-mcp/blob/main/CONTRIBUTING.md) · [Report a security issue](https://github.com/benjamin-di/newsclip-mcp/blob/main/SECURITY.md)
 
-## Development
-
-```sh
-uv sync --locked --extra local --extra mcp --extra signin
-uv run patchright install chromium
-make check
-make check-mcp
-```
-
-Offline tests use synthetic content and require no publisher credentials. Live
-provider checks are explicit private operator actions and are never run on a
-contributor's pull request. Public images and release archives are built from
-the public release source.
-
-## License
-
-[MIT](LICENSE) for original code. Dependencies retain their own licenses; see
-[NOTICE](NOTICE). Newsclip is not affiliated with the supported publishers.
-
-
-Optional operator maintenance, per-account credential configuration and trusted
-reverse proxy deployment are described in [Maintenance](docs/MAINTENANCE.md).
-Human sign-in remains the default; maintenance uses the same public package
-with separate runtime authority.
-
-See [Upgrading](docs/UPGRADING.md) for account, maintenance and health-contract changes.
-
-## Required controls for hosted adoption
-
-Set `CONNECTIONS_REQUIRE_CONTROLS=1` for hosted readers and credential writers.
-Missing control records then refuse access, including after a state directory
-is replaced. Existing standalone behavior remains available for unadopted state;
-saved initialization evidence still prevents recreating a lost adopted record.
-
-Before starting matching control-aware roles, explicitly initialize each reviewed
-account in its existing private state, using the same runtime user and paths:
-
-```sh
-python -m newsclip.connection_controls --initialize --root <user-state-root> --provider <configured-publisher>
-```
-
-This local operation makes no provider request. It preserves existing valid
-controls and refuses a missing record beside retained initialization evidence.
-It must not run automatically to repair a damaged or missing adopted volume.
-Keep markers with current controls, bindings, credentials and accounting; check
-actual mounted state before startup and recover on disposable copies. An older
-backup or an image that ignores controls is not a safe way to clear a disconnect.
+[MIT license](https://github.com/benjamin-di/newsclip-mcp/blob/main/LICENSE) for original code.
+[Third-party notices](https://github.com/benjamin-di/newsclip-mcp/blob/main/NOTICE) apply to dependencies.
+Newsclip is independent of the publishers listed above.

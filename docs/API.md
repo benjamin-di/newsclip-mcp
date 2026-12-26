@@ -3,6 +3,23 @@
 ## Python client
 
 `newsclip.client.NewsclipClient(url, token)` is a synchronous context manager.
+Install the remote client with `pip install newsclip` on Python 3.12 or later.
+From the [server setup](DEPLOYMENT.md#connect-a-reader) directory, try a search
+with your user URL and token file. Replace the example origin with yours.
+
+```python
+from pathlib import Path
+from newsclip.client import NewsclipClient
+
+with NewsclipClient(
+    "https://reader.example.com/users/alice",
+    Path("local/tokens/alice.token").read_text(),
+) as client:
+    response = client.search_many("energy", provider_keys=["cnbc"])
+    for result in response.results:
+        print(result.headline, result.url)
+```
+
 Give it the user's base URL, including `/users/USER`. Its methods return typed
 models: `search_many`, `get`, `save`, `archive_search`, `archive_get`,
 `reextract`, `session_status`, `connect` and `archive_integrity`.
@@ -52,9 +69,15 @@ See the [permission boundaries and revocation rules](AUTHENTICATION.md#permissio
 
 ## MCP
 
-Use streamable HTTP at `/users/USER/mcp` with that user's bearer token. Core
-operations are `search`, `get`, `save`, `archive_search`, `archive_get`,
-`reextract` and `session_status`; the standalone server adds `connect`.
+For local stdio, install `newsclip[local,mcp]` and run `newsclip mcp` through
+your client. This process uses your local account and has no sign-in tool.
+`search` returns one bounded batch of links and source status. Use `get` to
+read an article and `save` to keep it. Use `archive_search` and `archive_get`
+to find and reopen saved stories. `session_status` checks stored state only.
+Use `reextract` only to explicitly update an archived extraction.
+
+The standalone server adds `connect` to open the owner's Connections page.
+Use Streamable HTTP at `/users/USER/mcp` with that user's bearer token.
 The `save` tool's optional Markdown filename refers to that user's server
 export directory. CLI `save --out` instead writes to the client filesystem.
 

@@ -3,6 +3,17 @@
 All notable changes are recorded here. This project follows Semantic Versioning.
 Earlier releases are recorded in their release tags.
 
+## [2.6.12] - 2026-12-26
+
+### Fixed
+
+- Clarify how to try a public news search locally, connect an MCP client and sign in to subscriptions through the standalone server.
+
+### Upgrade
+
+- Action required: None.
+- Rollback: compatible with 2.6.11.
+
 ## [2.6.11] - 2026-12-24
 
 ### Fixed

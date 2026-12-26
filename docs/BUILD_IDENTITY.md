@@ -31,6 +31,11 @@ and installs matching distribution metadata before running acceptance.
 | Connections and browser authentication HTML | Forward installed host identity through signin-window's public `PageIdentity` API when the factory accepts it. Older renderers keep their existing HTML. |
 | Relay and direct viewer shells | Forward the same host identity through compatible `PageText` and `build_app` factories. Publisher pages and noVNC files remain dependency-owned. |
 
+For direct source packages, run
+`uv run python scripts/embed-build-identity.py <product-version> <full-revision>`
+before building. Direct image builds require `VERSION` and full `VCS_REF`
+build arguments.
+
 Both release workflows stamp before `uv build --no-sources`, check the actual
 wheel and sdist against the selected source fingerprint, compare their packaged
 application bytes, and probe an isolated wheel installation. The download-only

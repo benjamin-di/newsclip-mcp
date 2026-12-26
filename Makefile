@@ -1,11 +1,17 @@
 .PHONY: check check-mcp check-standalone check-runtime-lock rollback-check
 
 # Keep local and CI verification identical. Live providers are always explicit.
+TEST_XDIST ?= -n auto --dist worksteal
+
 check: check-runtime-lock
-	uv run --locked --extra local ruff check .
-	uv run --locked --extra local ruff format --check .
-	uv run --locked --extra local mypy src/newsclip
-	uv run --locked --extra local pytest -q -m "not live"
+	(uv run --locked --extra local ruff check . & \
+	 p1=$$!; \
+	 uv run --locked --extra local ruff format --check . & \
+	 p2=$$!; \
+	 uv run --locked --extra local mypy src/newsclip & \
+	 p3=$$!; \
+	 status=0; for pid in $$p1 $$p2 $$p3; do wait "$$pid" || status=$$?; done; exit "$$status")
+	uv run --locked --extra local pytest $(TEST_XDIST) -q -m "not live"
 	git diff --check
 	@if [ -f publish/config.toml ] && command -v publish-public >/dev/null 2>&1; then publish-public --check-head .; fi
 

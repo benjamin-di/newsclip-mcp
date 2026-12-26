@@ -3,16 +3,38 @@
 Run `newsclip --help` or `newsclip COMMAND --help` for the current options.
 Global options precede the command. `--version` reports the installed version.
 
+## Local use
+
+On Linux with Python 3.12 or later, install `pip install 'newsclip[local]'`
+in a virtual environment. Search a public provider, then replace `URL` with
+one of the returned article links.
+
+```sh
+newsclip search "energy" --source cnbc --json
+newsclip get 'URL'
+newsclip save 'URL' --out article.md
+newsclip archive-search "energy" --json
+```
+
+CNBC works over HTTP. Other sources, including AP News, may require Xvfb
+and Patchright Chromium on Linux even for a CLI search, because the CLI
+prepares the browser for possible fallback before making a request.
+
+The Markdown file is a separate export on the client. The archive remains
+searchable without that file. By default, `get` is transient. Check the server's
+[archive settings](DEPLOYMENT.md#configuration) if it saves reads automatically.
+
 ## Remote use
 
-The base package installs the remote client. Install `newsclip[local]` on a
+Use `pip install newsclip` for the remote client. Install `newsclip[local]` on a
 server or workstation that also performs publisher acquisition or local
 administration. Remote JSON successes use stdout; expected JSON failures use
 stderr with a nonzero exit code. Subcommand help requires no server or token.
+Substitute your own server origin and user ID below.
 
 ```sh
-newsclip --server http://127.0.0.1:8000/users/alice \
-  --token-file local/tokens/alice.token search "energy" --source ap --json
+newsclip --server https://reader.example.com/users/alice \
+  --token-file local/tokens/alice.token search "energy" --source cnbc --json
 ```
 
 `NEWSCLIP_URL` and `NEWSCLIP_TOKEN_FILE` provide the same defaults. HTTPS is
@@ -23,8 +45,8 @@ combined with a remote server URL.
 | Command | Behavior |
 |---|---|
 | `search QUERY` | Search selected or all providers; `--source` repeats; supports limit, date bounds, balanced/newest order and JSON |
-| `search QUERY --select N` | Read/save the chosen result; `--no-save` reads transiently |
-| `get URL` | Retrieve one verified article without archiving |
+| `search QUERY --select N` | Read/save the chosen result; `--no-save` uses the normal `get` policy |
+| `get URL` | Retrieve one verified article without archiving by default |
 | `save URL --out FILE` | Archive the article and export Markdown on the client's filesystem |
 | `archive-search QUERY` | Search the user's saved articles offline |
 | `archive-get ARTICLE_ID` | Read a saved article offline |

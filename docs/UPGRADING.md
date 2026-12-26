@@ -2,7 +2,7 @@
 
 ## Current: mandatory browser permissions
 
-Use published signin-window `>=0.4.7,<0.5` or the accepted release images.
+Use the signin-window dependency selected by [the lockfile](../uv.lock) or the matching release images.
 Every remote Connections action and viewer admission requires OIDC mapped to
 the registered owner. Reader tokens, proxy credentials and copied viewer URLs
 are not management authority. There is no link-only fallback or opt-in

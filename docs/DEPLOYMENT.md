@@ -5,13 +5,63 @@ and sign-in browser run as unprivileged users. Only the reader's port is
 published, on loopback by default; the login service and VNC stay private.
 The server and login images share the same release version.
 
-Run the README setup command from your checkout before starting Compose. It
-creates `local/config`, `local/tokens`, `local/state`, `local/data`, and `.env`
+## Set up the standalone server
+
+Use a fresh checkout, [uv](https://docs.astral.sh/uv/), and an OIDC provider
+that supports authorization code flow with PKCE. The example creates one user.
+Replace `https://reader.example.com` with your HTTPS origin. Repeat the
+`--user` option for additional readers.
+
+```sh
+git clone https://github.com/benjamin-di/newsclip-mcp.git
+cd newsclip-mcp
+uv sync --python 3.13 --locked --extra local --extra mcp --extra signin
+uv run --no-sync python scripts/setup.py --user alice --public-url https://reader.example.com
+```
+
+Setup creates `local/config`, `local/tokens`, `local/state`, `local/data`, and `.env`
 with private permissions and the current user/group ids. All generated state is
 ignored by Git. Run setup again with additional `--user` arguments to add users;
 existing matching credentials are preserved. Configure browser identity before
 starting either service; missing OIDC configuration prevents web startup.
-Restart both services afterwards.
+If you add users later, restart both services to load the new registry.
+
+Before first startup, follow [remote access](#remote-access) to choose the
+browser origin and register the callback. Set the issuer, client ID, group
+and one user mapping in `.env` using the [configuration table](#configuration).
+File settings inside the containers use `/config` for the host's `local/config`.
+For hosted deployments, review [required controls](#required-controls-for-hosted-adoption)
+before starting any readers or credential writers.
+
+Setup records the package version in `.env`. Pull both matching release images
+and check that the services become healthy.
+
+```sh
+docker compose pull
+docker compose up -d --no-build
+docker compose ps
+```
+
+For a source build, also export `VCS_REF="$(git rev-parse HEAD)"` before
+`docker compose build`. See [build identity](BUILD_IDENTITY.md).
+
+## Connect a reader
+
+Use the user URL printed by setup and its matching token file. Replace the
+example origin below with the one you configured.
+
+```sh
+export NEWSCLIP_URL=https://reader.example.com/users/alice
+export NEWSCLIP_TOKEN_FILE="$PWD/local/tokens/alice.token"
+uv run --no-sync newsclip search "energy" --source cnbc --json
+uv run --no-sync newsclip auth connect ft
+```
+
+Open the returned Connections page and follow the
+[sign-in steps](AUTHENTICATION.md). Then check the stored status with
+`uv run --no-sync newsclip auth status ft --json` and try a covered article.
+For MCP, use `$NEWSCLIP_URL/mcp` with the user's bearer token. The server adds
+`connect` to the [seven local tools](API.md#mcp).
 
 Browser identity, delegated API admission and publisher credentials are separate
 configuration boundaries. Read the [permissions model](AUTHENTICATION.md#permission-boundaries)
@@ -134,3 +184,24 @@ routes `connections/choose`, `connections/share`, `connections/unshare` and
 API bearer as browser authority. Sharing requires fresh browser authentication;
 selection is a single ordinary form submission. See [state recovery](SHARING.md#storage-and-recovery)
 before upgrading or selecting a rollback image.
+
+## Required controls for hosted adoption
+
+Set `CONNECTIONS_REQUIRE_CONTROLS=1` for hosted readers and credential writers.
+Missing control records then refuse access, including after a state directory
+is replaced. Existing standalone behavior remains available for unadopted state;
+saved initialization evidence still prevents recreating a lost adopted record.
+
+Before starting matching control-aware roles, explicitly initialize each reviewed
+account in its existing private state, using the same runtime user and paths:
+
+```sh
+python -m newsclip.connection_controls --initialize --root <user-state-root> --provider <configured-publisher>
+```
+
+This local operation makes no provider request. It preserves existing valid
+controls and refuses a missing record beside retained initialization evidence.
+It must not run automatically to repair a damaged or missing adopted volume.
+Keep markers with current controls, bindings, credentials and accounting; check
+actual mounted state before startup and recover on disposable copies. An older
+backup or an image that ignores controls is not a safe way to clear a disconnect.
